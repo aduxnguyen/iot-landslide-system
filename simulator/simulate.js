@@ -27,9 +27,10 @@ console.log(`[Simulator] Active Scenario: ${currentScenario.toUpperCase()}`);
 const hwState = {
   barrier: 'OPEN',      // 'OPEN' | 'CLOSED'
   buzzer: false,
-  led: 'GREEN',         // 'GREEN' | 'YELLOW' | 'RED'
+  led: 'GREEN',         // 'GREEN' | 'YELLOW' | 'RED' | 'OFF'
   mode: 'AUTO',         // 'AUTO' | 'MANUAL'
   local_alarm_latched: false,
+  system_state: 'NORMAL'
 };
 
 // Simulated Physics State
@@ -87,14 +88,28 @@ clientBottom.on('message', (topic, message) => {
   if (topic === 'landslide/node_bottom/state') {
     const desiredState = message.toString();
     console.log(`[Node Bottom] Server pushed state: ${desiredState}`);
-    if (desiredState === 'NORMAL') hwState.led = 'GREEN';
-    if (desiredState === 'WATCH') hwState.led = 'YELLOW';
-    if (desiredState === 'MOVEMENT') {
-      hwState.led = 'RED';
-      if (hwState.mode === 'AUTO') {
-        hwState.barrier = 'CLOSED';
+
+    // Chỉ đổi LED và Còi khi CHUYỂN TRẠNG THÁI
+    // Khi giữ nguyên trạng thái: không tắt đèn và không ghi đè trạng thái tắt còi thủ công
+    if (desiredState !== hwState.system_state) {
+      console.log(`🔄 [State Transition] ${hwState.system_state} -> ${desiredState}`);
+      hwState.system_state = desiredState;
+
+      if (desiredState === 'NORMAL') {
+        hwState.led = 'GREEN';
+        hwState.buzzer = false;
+        hwState.local_alarm_latched = false;
+      } else if (desiredState === 'WATCH') {
+        hwState.led = 'YELLOW';
+        hwState.buzzer = false;
+        hwState.local_alarm_latched = false;
+      } else if (desiredState === 'MOVEMENT') {
+        hwState.led = 'RED';
         hwState.buzzer = true;
         hwState.local_alarm_latched = true;
+        if (hwState.mode === 'AUTO') {
+          hwState.barrier = 'CLOSED';
+        }
       }
     }
     return;
@@ -118,15 +133,25 @@ clientBottom.on('message', (topic, message) => {
           hwState.local_alarm_latched = false;
           msg = 'Barie đã nâng lên mở đường';
           break;
+        case 'buzzer_on':
+          hwState.buzzer = true;
+          msg = 'Đã bật còi báo động';
+          break;
         case 'buzzer_mute':
+        case 'buzzer_off':
           hwState.buzzer = false;
           msg = 'Đã tắt còi báo';
+          break;
+        case 'set_led':
+          hwState.led = cmd.value || 'OFF';
+          msg = `Đã chọn đèn LED: ${hwState.led}`;
           break;
         case 'reset_alarm':
           hwState.barrier = 'OPEN';
           hwState.buzzer = false;
           hwState.local_alarm_latched = false;
           hwState.led = 'GREEN';
+          hwState.system_state = 'NORMAL';
           msg = 'Đã reset toàn bộ cảnh báo an toàn';
           break;
         case 'set_led_test':
@@ -216,6 +241,7 @@ setInterval(() => {
     state_local: stateLocal,
     barrier: hwState.barrier,
     buzzer: hwState.buzzer,
+    led: hwState.led,
     rssi: -62 + Math.floor(Math.random() * 6)
   });
   clientBottom.publish('landslide/node_bottom/telemetry', bottomPayload, { qos: 0 });

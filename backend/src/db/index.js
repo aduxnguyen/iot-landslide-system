@@ -29,6 +29,12 @@ export function initDatabase() {
   const schemaSql = fs.readFileSync(schemaPath, 'utf8');
   db.exec(schemaSql);
 
+  try {
+    db.exec("ALTER TABLE runtime_state ADD COLUMN led_state TEXT DEFAULT 'GREEN';");
+  } catch {
+    // Column already exists
+  }
+
   seedDefaultUsers();
   seedDefaultConfig();
   seedRuntimeState();

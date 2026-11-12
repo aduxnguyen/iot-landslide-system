@@ -42,6 +42,7 @@ export function getLatestTelemetry(req, res) {
       active_scenario_tag: runtime.active_scenario_tag || 'dry',
       barrier: runtime.barrier_state || 'OPEN',
       buzzer: Boolean(runtime.buzzer_state),
+      led: runtime.led_state || 'GREEN',
       node_top: {
         status: runtime.node_top_status || 'offline',
         last_seen: runtime.node_top_last_seen || 0,

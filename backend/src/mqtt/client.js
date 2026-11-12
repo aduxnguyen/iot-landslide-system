@@ -74,6 +74,7 @@ export function getMqttClient() {
 
 function handleIncomingMessage(topic, payload) {
   const nowSec = Math.floor(Date.now() / 1000);
+  console.log(`[MQTT RECV] ${topic}:`, payload.toString().slice(0, 120));
 
   // 1. Status Topic (Last Will / Online)
   if (topic === 'landslide/node_top/status') {
@@ -115,6 +116,9 @@ function handleIncomingMessage(topic, payload) {
         if (ack.state.buzzer !== undefined) {
           db.prepare('UPDATE runtime_state SET buzzer_state = ? WHERE id = 1').run(ack.state.buzzer ? 1 : 0);
         }
+        if (ack.state.led) {
+          db.prepare('UPDATE runtime_state SET led_state = ? WHERE id = 1').run(ack.state.led);
+        }
       }
 
       // Xóa timer và resolve promise
@@ -152,7 +156,7 @@ function handleIncomingMessage(topic, payload) {
         VALUES (?, 'node_top', ?, ?, ?)
       `).run(data.ts || nowSec, data.rain_mm_step ?? 0, data.soil_top ?? null, data.rssi ?? null);
 
-      db.prepare('UPDATE runtime_state SET node_top_status = "online", node_top_last_seen = ? WHERE id = 1').run(nowSec);
+      db.prepare("UPDATE runtime_state SET node_top_status = 'online', node_top_last_seen = ? WHERE id = 1").run(nowSec);
 
       // Gửi vào engine thuật toán
       processIncomingTelemetry({
@@ -172,46 +176,80 @@ function handleIncomingMessage(topic, payload) {
     if (topic === 'landslide/node_bottom/telemetry') {
       nodeHeartbeats.node_bottom.lastSeen = nowSec;
       nodeHeartbeats.node_bottom.status = 'online';
-      nodeHeartbeats.node_bottom.rssi = data.rssi ?? null;
+      const rssi = data.rssi ?? null;
+      nodeHeartbeats.node_bottom.rssi = rssi;
+
+      const soilBottom = data.soil_bottom ?? data.soil ?? null;
+      const tiltX = data.tilt_x ?? data.tx ?? null;
+      const tiltY = data.tilt_y ?? data.ty ?? null;
+      const tiltDelta = data.tilt_delta ?? data.td ?? null;
+      const stateLocal = data.state_local ?? data.st ?? 'NORMAL';
+      const barrier = data.barrier ?? data.bar ?? 'OPEN';
+      const buzzer = (data.buzzer !== undefined ? data.buzzer : data.bz) ? 1 : 0;
+      const led = data.led ?? null;
 
       db.prepare(`
         INSERT INTO telemetry (ts, node_id, soil_bottom, tilt_x, tilt_y, tilt_delta, state_local, barrier, buzzer, rssi)
         VALUES (?, 'node_bottom', ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         data.ts || nowSec,
-        data.soil_bottom ?? null,
-        data.tilt_x ?? null,
-        data.tilt_y ?? null,
-        data.tilt_delta ?? null,
-        data.state_local || 'NORMAL',
-        data.barrier || 'OPEN',
-        data.buzzer ? 1 : 0,
-        data.rssi ?? null
+        soilBottom,
+        tiltX,
+        tiltY,
+        tiltDelta,
+        stateLocal,
+        barrier,
+        buzzer,
+        rssi
       );
 
-      db.prepare(`
-        UPDATE runtime_state SET
-          node_bottom_status = "online",
-          node_bottom_last_seen = ?,
-          barrier_state = ?,
-          buzzer_state = ?
-        WHERE id = 1
-      `).run(nowSec, data.barrier || 'OPEN', data.buzzer ? 1 : 0);
+      if (led) {
+        db.prepare(`
+          UPDATE runtime_state SET
+            node_bottom_status = 'online',
+            node_bottom_last_seen = ?,
+            barrier_state = ?,
+            buzzer_state = ?,
+            led_state = ?
+          WHERE id = 1
+        `).run(nowSec, barrier, buzzer, led);
+      } else {
+        db.prepare(`
+          UPDATE runtime_state SET
+            node_bottom_status = 'online',
+            node_bottom_last_seen = ?,
+            barrier_state = ?,
+            buzzer_state = ?
+          WHERE id = 1
+        `).run(nowSec, barrier, buzzer);
+      }
 
       // Gửi vào engine thuật toán
       processIncomingTelemetry({
         ts: data.ts || nowSec,
-        soil_bottom: data.soil_bottom,
-        tilt_x: data.tilt_x,
-        tilt_y: data.tilt_y,
-        tilt_delta: data.tilt_delta,
-        state_local: data.state_local
+        soil_bottom: soilBottom,
+        tilt_x: tiltX,
+        tilt_y: tiltY,
+        tilt_delta: tiltDelta,
+        state_local: stateLocal
       });
 
       if (broadcastCallback) {
         broadcastCallback({
           type: 'TELEMETRY_BOTTOM',
-          data: { ...data, status: 'online' }
+          data: {
+            ts: data.ts || nowSec,
+            soil_bottom: soilBottom,
+            tilt_x: tiltX,
+            tilt_y: tiltY,
+            tilt_delta: tiltDelta,
+            state_local: stateLocal,
+            barrier,
+            buzzer: buzzer === 1,
+            led: led || 'GREEN',
+            rssi,
+            status: 'online'
+          }
         });
       }
     }
@@ -220,22 +258,22 @@ function handleIncomingMessage(topic, payload) {
   }
 }
 
-// Watchdog: kiểm tra node không gửi dữ liệu quá 6s (~3 chu kỳ 2s)
+// Watchdog: kiểm tra node không gửi dữ liệu quá 10s (~5 chu kỳ 2s)
 function checkNodesOffline() {
   const now = Math.floor(Date.now() / 1000);
   let changed = false;
 
-  if (nodeHeartbeats.node_top.status === 'online' && (now - nodeHeartbeats.node_top.lastSeen > 6)) {
+  if (nodeHeartbeats.node_top.status === 'online' && (now - nodeHeartbeats.node_top.lastSeen > 10)) {
     nodeHeartbeats.node_top.status = 'offline';
-    db.prepare('UPDATE runtime_state SET node_top_status = "offline" WHERE id = 1').run();
-    console.warn('⚠ [Watchdog] Node Top offline (no telemetry for > 6s).');
+    db.prepare("UPDATE runtime_state SET node_top_status = 'offline' WHERE id = 1").run();
+    console.warn('⚠ [Watchdog] Node Top offline (no telemetry for > 10s).');
     changed = true;
   }
 
-  if (nodeHeartbeats.node_bottom.status === 'online' && (now - nodeHeartbeats.node_bottom.lastSeen > 6)) {
+  if (nodeHeartbeats.node_bottom.status === 'online' && (now - nodeHeartbeats.node_bottom.lastSeen > 10)) {
     nodeHeartbeats.node_bottom.status = 'offline';
-    db.prepare('UPDATE runtime_state SET node_bottom_status = "offline" WHERE id = 1').run();
-    console.warn('⚠ [Watchdog] Node Bottom offline (no telemetry for > 6s).');
+    db.prepare("UPDATE runtime_state SET node_bottom_status = 'offline' WHERE id = 1").run();
+    console.warn('⚠ [Watchdog] Node Bottom offline (no telemetry for > 10s).');
     changed = true;
   }
 

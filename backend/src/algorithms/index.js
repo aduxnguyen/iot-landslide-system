@@ -70,11 +70,13 @@ export function processIncomingTelemetry(data) {
 
     console.log(`🚨 [Algorithm A - PROPOSED] State Changed -> ${resProposed.state}: ${resProposed.reason}`);
 
-    // Hành động kích hoạt chấp hành tự động nếu ở chế độ AUTO và vào MOVEMENT
+    // Hành động kích hoạt chấp hành tự động khi có chuyển trạng thái (state transition)
     if (resProposed.state === 'MOVEMENT') {
+      db.prepare("UPDATE runtime_state SET led_state = 'RED', buzzer_state = 1 WHERE id = 1").run();
       if (mqttClientInstance) {
         mqttClientInstance.publish('landslide/node_bottom/state', 'MOVEMENT', { retain: true, qos: 1 });
         if (controlMode === 'AUTO') {
+          db.prepare("UPDATE runtime_state SET barrier_state = 'CLOSED' WHERE id = 1").run();
           const cmdId = 'auto_' + Date.now();
           const cmdPayload = JSON.stringify({
             cmd_id: cmdId,
@@ -86,10 +88,12 @@ export function processIncomingTelemetry(data) {
         }
       }
     } else if (resProposed.state === 'WATCH') {
+      db.prepare("UPDATE runtime_state SET led_state = 'YELLOW', buzzer_state = 0 WHERE id = 1").run();
       if (mqttClientInstance) {
         mqttClientInstance.publish('landslide/node_bottom/state', 'WATCH', { retain: true, qos: 1 });
       }
     } else if (resProposed.state === 'NORMAL') {
+      db.prepare("UPDATE runtime_state SET led_state = 'GREEN', buzzer_state = 0 WHERE id = 1").run();
       if (mqttClientInstance) {
         mqttClientInstance.publish('landslide/node_bottom/state', 'NORMAL', { retain: true, qos: 1 });
       }

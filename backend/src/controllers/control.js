@@ -13,7 +13,10 @@ export async function sendControlCommand(req, res) {
     'barrier_close',
     'barrier_open',
     'buzzer_mute',
+    'buzzer_off',
+    'buzzer_on',
     'reset_alarm',
+    'set_led',
     'set_led_test',
     'set_mode'
   ];
@@ -92,6 +95,21 @@ export async function sendControlCommand(req, res) {
 
   try {
     const ackResult = await executeCommandWithRetry(mqttClient, cmdId, cmdPayload, 2, 5000);
+
+    // Đồng bộ trạng thái vào runtime_state
+    if (action === 'barrier_close') {
+      db.prepare("UPDATE runtime_state SET barrier_state = 'CLOSED' WHERE id = 1").run();
+    } else if (action === 'barrier_open') {
+      db.prepare("UPDATE runtime_state SET barrier_state = 'OPEN' WHERE id = 1").run();
+    } else if (action === 'buzzer_on') {
+      db.prepare("UPDATE runtime_state SET buzzer_state = 1 WHERE id = 1").run();
+    } else if (action === 'buzzer_mute' || action === 'buzzer_off') {
+      db.prepare("UPDATE runtime_state SET buzzer_state = 0 WHERE id = 1").run();
+    } else if (action === 'set_led') {
+      db.prepare("UPDATE runtime_state SET led_state = ? WHERE id = 1").run(String(value));
+    } else if (action === 'reset_alarm') {
+      db.prepare("UPDATE runtime_state SET barrier_state = 'OPEN', buzzer_state = 0, led_state = 'GREEN' WHERE id = 1").run();
+    }
 
     recordAuditLog({
       userId: user.id,

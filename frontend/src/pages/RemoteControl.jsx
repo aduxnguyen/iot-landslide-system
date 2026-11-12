@@ -12,7 +12,10 @@ import {
   XCircle,
   AlertOctagon,
   Clock,
-  History
+  History,
+  Power,
+  Lightbulb,
+  Sparkles
 } from 'lucide-react';
 import { ModalConfirm } from '../components/ModalConfirm';
 
@@ -20,6 +23,7 @@ export function RemoteControl({ nodeStatus, latestData }) {
   const [controlMode, setControlMode] = useState('AUTO');
   const [barrierState, setBarrierState] = useState('OPEN');
   const [buzzerState, setBuzzerState] = useState(false);
+  const [ledState, setLedState] = useState('GREEN');
   const [isLatched, setIsLatched] = useState(false);
 
   // Safe reset state
@@ -50,6 +54,7 @@ export function RemoteControl({ nodeStatus, latestData }) {
         setControlMode(json.runtime.control_mode || 'AUTO');
         setBarrierState(json.runtime.barrier || 'OPEN');
         setBuzzerState(Boolean(json.runtime.buzzer));
+        setLedState(json.runtime.led || 'GREEN');
         setIsLatched(Boolean(json.runtime.is_latched));
         setSafeInfo({
           safeDuration: json.latest.safe_duration_sec || 0,
@@ -91,6 +96,7 @@ export function RemoteControl({ nodeStatus, latestData }) {
     if (latestData.type === 'TELEMETRY_BOTTOM') {
       if (latestData.data.barrier) setBarrierState(latestData.data.barrier);
       if (latestData.data.buzzer !== undefined) setBuzzerState(Boolean(latestData.data.buzzer));
+      if (latestData.data.led) setLedState(latestData.data.led);
     }
 
     if (latestData.type === 'ALGORITHM_EVALUATION') {
@@ -103,12 +109,30 @@ export function RemoteControl({ nodeStatus, latestData }) {
           currentTiltDelta: snap.tilt_delta_smoothed ?? prev.currentTiltDelta
         }));
       }
+
+      const propState = latestData.data.proposed?.state;
+      if (propState === 'MOVEMENT') {
+        setLedState('RED');
+        setBuzzerState(true);
+        if (controlMode === 'AUTO') setBarrierState('CLOSED');
+      } else if (propState === 'WATCH') {
+        setLedState('YELLOW');
+        setBuzzerState(false);
+      } else if (propState === 'NORMAL') {
+        setLedState('GREEN');
+        setBuzzerState(false);
+      }
     }
 
     if (latestData.type === 'CMD_ACK') {
+      if (latestData.data?.state) {
+        if (latestData.data.state.barrier) setBarrierState(latestData.data.state.barrier);
+        if (latestData.data.state.buzzer !== undefined) setBuzzerState(Boolean(latestData.data.state.buzzer));
+        if (latestData.data.state.led) setLedState(latestData.data.state.led);
+      }
       fetchHistory();
     }
-  }, [latestData]);
+  }, [latestData, controlMode]);
 
   // Dispatch Command API
   const sendCommand = async (action, value = null, force = false) => {
@@ -120,7 +144,7 @@ export function RemoteControl({ nodeStatus, latestData }) {
       return;
     }
 
-    setPendingAction(action);
+    setPendingAction(action + (value ? `_${value}` : ''));
     setActionFeedback(null);
 
     try {
@@ -139,13 +163,20 @@ export function RemoteControl({ nodeStatus, latestData }) {
         });
         if (action === 'set_mode') setControlMode(value);
         if (action === 'barrier_close') setBarrierState('CLOSED');
-        if (action === 'barrier_open' || action === 'reset_alarm') {
+        if (action === 'barrier_open') setBarrierState('OPEN');
+        if (action === 'buzzer_on') setBuzzerState(true);
+        if (action === 'buzzer_mute' || action === 'buzzer_off') setBuzzerState(false);
+        if (action === 'set_led') setLedState(value);
+        if (action === 'reset_alarm') {
           setBarrierState('OPEN');
           setIsLatched(false);
           setBuzzerState(false);
+          setLedState('GREEN');
         }
-        if (action === 'buzzer_mute') setBuzzerState(false);
       } else {
+        if (json.requiresConfirm) {
+          setIsModalOpen(true);
+        }
         setActionFeedback({
           type: 'error',
           message: json.error || 'Lệnh thất bại.'
@@ -160,6 +191,37 @@ export function RemoteControl({ nodeStatus, latestData }) {
       setPendingAction(null);
       fetchHistory();
     }
+  };
+
+  // Nút đóng/mở barrier trong cùng 1 nút: ON thì mở, OFF thì đóng
+  const handleToggleBarrier = () => {
+    if (barrierState === 'OPEN') {
+      // Đang MỞ (ON) -> Bấm để ĐÓNG (OFF)
+      sendCommand('barrier_close');
+    } else {
+      // Đang ĐÓNG (OFF) -> Bấm để MỞ (ON)
+      if (isLatched) {
+        setIsModalOpen(true);
+      } else {
+        sendCommand('barrier_open');
+      }
+    }
+  };
+
+  // Nút mở/tắt còi trong cùng 1 nút: ON thì kêu, OFF thì tắt
+  const handleToggleBuzzer = () => {
+    if (buzzerState) {
+      // Đang BẬT / KÊU (ON) -> Bấm để TẮT (OFF)
+      sendCommand('buzzer_mute');
+    } else {
+      // Đang TẮT (OFF) -> Bấm để MỞ / BẬT (ON)
+      sendCommand('buzzer_on');
+    }
+  };
+
+  // Nút chọn LED
+  const handleSelectLed = (color) => {
+    sendCommand('set_led', color);
   };
 
   return (
@@ -247,13 +309,25 @@ export function RemoteControl({ nodeStatus, latestData }) {
             <div className="flex items-center justify-between p-3 rounded-lg bg-slate-950 border border-slate-800 text-sm">
               <span className="text-slate-300">Barie Servo SG90:</span>
               <span className={`font-mono font-bold ${barrierState === 'CLOSED' ? 'text-red-400' : 'text-emerald-400'}`}>
-                {barrierState === 'CLOSED' ? 'ĐANG ĐÓNG' : 'ĐANG MỞ'}
+                {barrierState === 'CLOSED' ? 'ĐANG ĐÓNG (OFF)' : 'ĐANG MỞ (ON)'}
               </span>
             </div>
             <div className="flex items-center justify-between p-3 rounded-lg bg-slate-950 border border-slate-800 text-sm">
               <span className="text-slate-300">Còi Buzzer Cảnh Báo:</span>
-              <span className={`font-mono font-bold ${buzzerState ? 'text-red-400' : 'text-slate-400'}`}>
-                {buzzerState ? 'ĐANG KÊU' : 'TẮT'}
+              <span className={`font-mono font-bold ${buzzerState ? 'text-amber-400 animate-pulse' : 'text-slate-400'}`}>
+                {buzzerState ? 'ĐANG KÊU (ON)' : 'TẮT (OFF)'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between p-3 rounded-lg bg-slate-950 border border-slate-800 text-sm">
+              <span className="text-slate-300">Đèn LED Hiện Tại:</span>
+              <span className={`font-mono font-bold ${
+                ledState === 'RED' ? 'text-red-400' :
+                ledState === 'YELLOW' ? 'text-amber-400' :
+                ledState === 'GREEN' ? 'text-emerald-400' : 'text-slate-400'
+              }`}>
+                {ledState === 'RED' ? 'ĐỎ (SẠT LỞ)' :
+                 ledState === 'YELLOW' ? 'VÀNG (CẢNH GIỚI)' :
+                 ledState === 'GREEN' ? 'XANH (AN TOÀN)' : 'TẮT'}
               </span>
             </div>
             <div className="flex items-center justify-between p-3 rounded-lg bg-slate-950 border border-slate-800 text-sm">
@@ -277,87 +351,235 @@ export function RemoteControl({ nodeStatus, latestData }) {
             </span>
           </div>
 
+          {/* GRID 2 NÚT CHÍNH: NÚT BARRIER VÀ NÚT CÒI (ĐÓNG/MỞ TRONG CÙNG 1 NÚT) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {/* Nút 1: Hạ Barie Khẩn Cấp */}
-            <button
-              type="button"
-              disabled={!isBottomOnline || pendingAction === 'barrier_close'}
-              onClick={() => sendCommand('barrier_close')}
-              className="p-4 rounded-xl bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-left transition disabled:opacity-50 disabled:cursor-not-allowed group"
-            >
-              <div className="flex items-center justify-between mb-2">
-                <span className="font-bold text-sm text-red-300 group-hover:text-red-200">
-                  Hạ Barie Đóng Đường
+            {/* NÚT 1: ĐÓNG & MỞ BARRIER TRONG CÙNG 1 NÚT (ON = MỞ, OFF = ĐÓNG) */}
+            <div className={`p-5 rounded-xl border transition-all ${
+              barrierState === 'OPEN'
+                ? 'bg-emerald-950/20 border-emerald-500/40 hover:border-emerald-500/60'
+                : 'bg-red-950/20 border-red-500/40 hover:border-red-500/60'
+            }`}>
+              <div className="flex items-center justify-between mb-3">
+                <div className="flex items-center gap-2">
+                  <div className={`w-3 h-3 rounded-full ${barrierState === 'OPEN' ? 'bg-emerald-500 shadow-lg shadow-emerald-500/50' : 'bg-red-500 shadow-lg shadow-red-500/50'}`} />
+                  <span className="font-bold text-sm text-slate-100">
+                    Barie Tự Động (Servo SG90)
+                  </span>
+                </div>
+                <span className={`px-2.5 py-0.5 rounded-full text-xs font-black tracking-wide font-mono ${
+                  barrierState === 'OPEN'
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                    : 'bg-red-500/20 text-red-300 border border-red-500/40'
+                }`}>
+                  {barrierState === 'OPEN' ? 'BẬT: MỞ (ON)' : 'TẮT: ĐÓNG (OFF)'}
                 </span>
-                <AlertOctagon className="w-5 h-5 text-red-400" />
               </div>
-              <p className="text-xs text-slate-400">
-                Lập tức điều khiển Servo SG90 quay 90° để hạ thanh chắn ngăn phương tiện đi vào sườn dốc.
-              </p>
-              {pendingAction === 'barrier_close' && (
-                <span className="text-xs text-sky-400 mt-2 block animate-pulse">Đang gửi lệnh & chờ ACK...</span>
-              )}
-            </button>
 
-            {/* Nút 2: Tắt Còi Cảnh Báo */}
-            <button
-              type="button"
-              disabled={!isBottomOnline || pendingAction === 'buzzer_mute'}
-              onClick={() => sendCommand('buzzer_mute')}
-              className="p-4 rounded-xl bg-slate-800/80 hover:bg-slate-700/80 border border-slate-700 text-left transition disabled:opacity-50 disabled:cursor-not-allowed group"
-            >
-              <div className="flex items-center justify-between mb-2">
-                <span className="font-bold text-sm text-slate-200 group-hover:text-white">
-                  Tắt Còi Buzzer
-                </span>
-                <VolumeX className="w-5 h-5 text-amber-400" />
-              </div>
-              <p className="text-xs text-slate-400">
-                Tạm dừng còi báo động tại mô hình sau khi người giám sát đã tiếp nhận thông tin hiện trường.
+              <p className="text-xs text-slate-400 mb-4 min-h-[32px]">
+                {barrierState === 'OPEN'
+                  ? 'Thanh chắn đang MỞ (0°) cho xe lưu thông. Nhấn nút để hạ barie đóng đường.'
+                  : 'Thanh chắn đang ĐÓNG (90°) chặn đường an toàn. Nhấn nút để mở lại barie.'}
               </p>
-              {pendingAction === 'buzzer_mute' && (
-                <span className="text-xs text-sky-400 mt-2 block animate-pulse">Đang gửi lệnh & chờ ACK...</span>
-              )}
-            </button>
 
-            {/* Nút 3: Test Đèn LED / Còi */}
-            <button
-              type="button"
-              disabled={!isBottomOnline || pendingAction === 'set_led_test'}
-              onClick={() => sendCommand('set_led_test', 'TEST_CYCLE')}
-              className="p-4 rounded-xl bg-slate-800/80 hover:bg-slate-700/80 border border-slate-700 text-left transition disabled:opacity-50 disabled:cursor-not-allowed group"
-            >
-              <div className="flex items-center justify-between mb-2">
-                <span className="font-bold text-sm text-slate-200 group-hover:text-white">
-                  Kiểm Tra Đèn & Còi (Test)
-                </span>
-                <Radio className="w-5 h-5 text-sky-400" />
-              </div>
-              <p className="text-xs text-slate-400">
-                Kích hoạt nhấp nháy đèn LED Xanh/Vàng/Đỏ và bíp còi 1 lần để nghiệm thu phần cứng tại chỗ.
-              </p>
-              {pendingAction === 'set_led_test' && (
-                <span className="text-xs text-sky-400 mt-2 block animate-pulse">Đang gửi lệnh & chờ ACK...</span>
-              )}
-            </button>
+              <button
+                type="button"
+                disabled={!isBottomOnline || pendingAction === 'barrier_close' || pendingAction === 'barrier_open'}
+                onClick={handleToggleBarrier}
+                className={`w-full py-3 px-4 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 shadow-lg disabled:opacity-50 disabled:cursor-not-allowed ${
+                  barrierState === 'OPEN'
+                    ? 'bg-gradient-to-r from-red-600 to-rose-700 hover:from-red-500 hover:to-rose-600 text-white shadow-red-900/30'
+                    : 'bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-500 hover:to-teal-600 text-white shadow-emerald-900/30'
+                }`}
+              >
+                {barrierState === 'OPEN' ? (
+                  <>
+                    <AlertOctagon className="w-5 h-5 text-white shrink-0" />
+                    <span>HẠ BARIE (ĐÓNG - OFF)</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle className="w-5 h-5 text-white shrink-0" />
+                    <span>NÂNG BARIE (MỞ - ON)</span>
+                  </>
+                )}
+              </button>
 
-            {/* Nút 4: Mở Barie Bình Thường (Ở chế độ Manual) */}
-            <button
-              type="button"
-              disabled={!isBottomOnline || isLatched || pendingAction === 'barrier_open'}
-              onClick={() => sendCommand('barrier_open')}
-              className="p-4 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-left transition disabled:opacity-50 disabled:cursor-not-allowed group"
-            >
-              <div className="flex items-center justify-between mb-2">
-                <span className="font-bold text-sm text-emerald-300 group-hover:text-emerald-200">
-                  Mở Barie (Thủ công)
+              {(pendingAction === 'barrier_close' || pendingAction === 'barrier_open') && (
+                <span className="text-xs text-sky-400 mt-2 block animate-pulse text-center">
+                  Đang gửi lệnh &amp; chờ vi điều khiển phản hồi...
                 </span>
-                <CheckCircle className="w-5 h-5 text-emerald-400" />
+              )}
+            </div>
+
+            {/* NÚT 2: MỞ CÒI & TẮT CÒI TRONG CÙNG 1 NÚT */}
+            <div className={`p-5 rounded-xl border transition-all ${
+              buzzerState
+                ? 'bg-amber-950/20 border-amber-500/40 hover:border-amber-500/60 ring-1 ring-amber-500/30'
+                : 'bg-slate-950/40 border-slate-800 hover:border-slate-700'
+            }`}>
+              <div className="flex items-center justify-between mb-3">
+                <div className="flex items-center gap-2">
+                  <div className={`w-3 h-3 rounded-full ${buzzerState ? 'bg-amber-400 animate-ping' : 'bg-slate-600'}`} />
+                  <span className="font-bold text-sm text-slate-100">
+                    Còi Báo Động (Buzzer)
+                  </span>
+                </div>
+                <span className={`px-2.5 py-0.5 rounded-full text-xs font-black tracking-wide font-mono ${
+                  buzzerState
+                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                    : 'bg-slate-800 text-slate-400 border border-slate-700'
+                }`}>
+                  {buzzerState ? 'ĐANG KÊU (ON)' : 'ĐANG TẮT (OFF)'}
+                </span>
               </div>
-              <p className="text-xs text-slate-400">
-                Nâng thanh chắn barie lên khi không ở trong trạng thái khóa chốt nguy hiểm.
+
+              <p className="text-xs text-slate-400 mb-4 min-h-[32px]">
+                {buzzerState
+                  ? 'Còi hiện trường đang BẬT kêu liên tục. Nhấn nút để tắt còi báo động.'
+                  : 'Còi hiện trường đang TẮT. Nhấn nút để bật còi phát âm thanh cảnh báo.'}
               </p>
-            </button>
+
+              <button
+                type="button"
+                disabled={!isBottomOnline || pendingAction === 'buzzer_mute' || pendingAction === 'buzzer_on'}
+                onClick={handleToggleBuzzer}
+                className={`w-full py-3 px-4 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 shadow-lg disabled:opacity-50 disabled:cursor-not-allowed ${
+                  buzzerState
+                    ? 'bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 text-white shadow-amber-900/30'
+                    : 'bg-gradient-to-r from-sky-600 to-blue-600 hover:from-sky-500 hover:to-blue-500 text-white shadow-sky-900/30'
+                }`}
+              >
+                {buzzerState ? (
+                  <>
+                    <VolumeX className="w-5 h-5 text-white shrink-0" />
+                    <span>TẮT CÒI BÁO ĐỘNG (OFF)</span>
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="w-5 h-5 text-white shrink-0" />
+                    <span>MỞ CÒI BÁO ĐỘNG (ON)</span>
+                  </>
+                )}
+              </button>
+
+              {(pendingAction === 'buzzer_mute' || pendingAction === 'buzzer_on') && (
+                <span className="text-xs text-sky-400 mt-2 block animate-pulse text-center">
+                  Đang gửi lệnh &amp; chờ vi điều khiển phản hồi...
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* NÚT 3: CỤM NÚT CHỌN ĐÈN LED (LED SELECTOR) */}
+          <div className="p-5 rounded-xl bg-slate-950/60 border border-slate-800 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Lightbulb className="w-5 h-5 text-amber-400" />
+                <h3 className="font-bold text-sm text-slate-100">
+                  Điều Khiển &amp; Chọn Đèn LED Cảnh Báo
+                </h3>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-slate-400">Đèn hiện tại:</span>
+                <span className={`px-2.5 py-0.5 rounded-full text-xs font-black font-mono tracking-wider ${
+                  ledState === 'RED'
+                    ? 'bg-red-500/20 text-red-300 border border-red-500/50 shadow-sm shadow-red-500/20'
+                    : ledState === 'YELLOW'
+                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50 shadow-sm shadow-amber-500/20'
+                    : ledState === 'GREEN'
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/50 shadow-sm shadow-emerald-500/20'
+                    : 'bg-slate-800 text-slate-400 border border-slate-700'
+                }`}>
+                  {ledState === 'RED' && '🔴 LED ĐỎ (SẠT LỞ / MOVEMENT)'}
+                  {ledState === 'YELLOW' && '🟡 LED VÀNG (CẢNH GIỚI / WATCH)'}
+                  {ledState === 'GREEN' && '🟢 LED XANH (AN TOÀN / NORMAL)'}
+                  {ledState === 'OFF' && '⚫ TẤT CẢ LED ĐÃ TẮT'}
+                  {!['RED', 'YELLOW', 'GREEN', 'OFF'].includes(ledState) && ledState}
+                </span>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-400">
+              Chọn màu đèn LED để xuất tín hiệu trực tiếp tại chân dốc (D7: Xanh, D8: Vàng, D2/D0: Đỏ). Tự động giữ nguyên trạng thái cho đến khi đổi trạng thái hệ thống hoặc bạn chọn màu khác.
+            </p>
+
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+              {/* Option 1: LED Xanh */}
+              <button
+                type="button"
+                disabled={!isBottomOnline || pendingAction === 'set_led_GREEN'}
+                onClick={() => handleSelectLed('GREEN')}
+                className={`p-3 rounded-xl border text-center transition flex flex-col items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed ${
+                  ledState === 'GREEN'
+                    ? 'bg-emerald-600/30 border-emerald-500 text-emerald-200 ring-2 ring-emerald-500/50 shadow-lg shadow-emerald-950/50'
+                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-emerald-500/40 hover:bg-slate-800/80'
+                }`}
+              >
+                <div className="w-4 h-4 rounded-full bg-emerald-500 shadow-md shadow-emerald-400/50" />
+                <span className="text-xs font-bold">LED Xanh</span>
+                <span className="text-[10px] text-slate-400 font-mono">Bình thường</span>
+              </button>
+
+              {/* Option 2: LED Vàng */}
+              <button
+                type="button"
+                disabled={!isBottomOnline || pendingAction === 'set_led_YELLOW'}
+                onClick={() => handleSelectLed('YELLOW')}
+                className={`p-3 rounded-xl border text-center transition flex flex-col items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed ${
+                  ledState === 'YELLOW'
+                    ? 'bg-amber-600/30 border-amber-500 text-amber-200 ring-2 ring-amber-500/50 shadow-lg shadow-amber-950/50'
+                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-amber-500/40 hover:bg-slate-800/80'
+                }`}
+              >
+                <div className="w-4 h-4 rounded-full bg-amber-400 shadow-md shadow-amber-400/50" />
+                <span className="text-xs font-bold">LED Vàng</span>
+                <span className="text-[10px] text-slate-400 font-mono">Cảnh giới</span>
+              </button>
+
+              {/* Option 3: LED Đỏ */}
+              <button
+                type="button"
+                disabled={!isBottomOnline || pendingAction === 'set_led_RED'}
+                onClick={() => handleSelectLed('RED')}
+                className={`p-3 rounded-xl border text-center transition flex flex-col items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed ${
+                  ledState === 'RED'
+                    ? 'bg-red-600/30 border-red-500 text-red-200 ring-2 ring-red-500/50 shadow-lg shadow-red-950/50'
+                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-red-500/40 hover:bg-slate-800/80'
+                }`}
+              >
+                <div className="w-4 h-4 rounded-full bg-red-500 shadow-md shadow-red-400/50" />
+                <span className="text-xs font-bold">LED Đỏ</span>
+                <span className="text-[10px] text-slate-400 font-mono">Sạt lở đất</span>
+              </button>
+
+              {/* Option 4: Tắt LED */}
+              <button
+                type="button"
+                disabled={!isBottomOnline || pendingAction === 'set_led_OFF'}
+                onClick={() => handleSelectLed('OFF')}
+                className={`p-3 rounded-xl border text-center transition flex flex-col items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed ${
+                  ledState === 'OFF'
+                    ? 'bg-slate-800 border-slate-600 text-white ring-2 ring-slate-500 shadow-lg'
+                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700 hover:bg-slate-800/80'
+                }`}
+              >
+                <div className="w-4 h-4 rounded-full bg-slate-700 border border-slate-600" />
+                <span className="text-xs font-bold">Tắt Hết LED</span>
+                <span className="text-[10px] text-slate-500 font-mono">Thủ công</span>
+              </button>
+
+              {/* Option 5: Test LED & Còi */}
+              <button
+                type="button"
+                disabled={!isBottomOnline || pendingAction === 'set_led_test'}
+                onClick={() => sendCommand('set_led_test', 'TEST_CYCLE')}
+                className="col-span-2 sm:col-span-1 p-3 rounded-xl border border-slate-800 bg-slate-900 text-slate-300 hover:border-sky-500/50 hover:bg-slate-800/80 text-center transition flex flex-col items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed group"
+              >
+                <Sparkles className="w-4 h-4 text-sky-400 group-hover:rotate-12 transition-transform" />
+                <span className="text-xs font-bold text-sky-300">Test Đèn/Còi</span>
+                <span className="text-[10px] text-slate-400 font-mono">Chạy chu trình</span>
+              </button>
+            </div>
           </div>
 
           {/* NÚT QUAN TRỌNG NHẤT: XÁC NHẬN AN TOÀN VÀ MỞ LẠI (2-STEP MODAL) */}

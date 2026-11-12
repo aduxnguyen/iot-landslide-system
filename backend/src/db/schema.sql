@@ -104,5 +104,6 @@ CREATE TABLE IF NOT EXISTS runtime_state (
     node_bottom_last_seen INTEGER DEFAULT 0,
     barrier_state TEXT DEFAULT 'OPEN',
     buzzer_state INTEGER DEFAULT 0,
+    led_state TEXT DEFAULT 'GREEN',
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );

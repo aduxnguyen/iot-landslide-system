@@ -28,7 +28,7 @@ export function RealtimeCharts({ latestData }) {
         const formatted = json.telemetry.map((t) => ({
           ...t,
           timeStr: new Date(t.ts * 1000).toLocaleTimeString(),
-          rain_mm_step: t.rain_mm_step || 0,
+          hasRainSample: t.node_id === 'node_top',
           soil_top: t.soil_top,
           soil_bottom: t.soil_bottom,
           tilt_delta: t.tilt_delta
@@ -53,6 +53,7 @@ export function RealtimeCharts({ latestData }) {
 
     if (latestData.type === 'TELEMETRY_TOP' || latestData.type === 'TELEMETRY_BOTTOM') {
       const d = latestData.data;
+      const isTop = latestData.type === 'TELEMETRY_TOP';
       const ts = d.ts || Math.floor(Date.now() / 1000);
       const timeStr = new Date(ts * 1000).toLocaleTimeString();
 
@@ -66,7 +67,8 @@ export function RealtimeCharts({ latestData }) {
             soil_top: d.soil_top !== undefined ? d.soil_top : last.soil_top,
             soil_bottom: d.soil_bottom !== undefined ? d.soil_bottom : last.soil_bottom,
             tilt_delta: d.tilt_delta !== undefined ? d.tilt_delta : last.tilt_delta,
-            rain_mm_step: d.rain_mm_step !== undefined ? d.rain_mm_step : last.rain_mm_step,
+            hasRainSample: isTop || last.hasRainSample,
+            rain_wet: isTop ? d.rain_wet : last.rain_wet,
           };
           return updated;
         }
@@ -79,7 +81,8 @@ export function RealtimeCharts({ latestData }) {
             soil_top: d.soil_top ?? null,
             soil_bottom: d.soil_bottom ?? null,
             tilt_delta: d.tilt_delta ?? null,
-            rain_mm_step: d.rain_mm_step ?? 0,
+            hasRainSample: isTop,
+            rain_wet: isTop ? d.rain_wet : null,
           }
         ];
         // Giữ tối đa 150 điểm cho biểu đồ mượt mà
@@ -160,7 +163,7 @@ export function RealtimeCharts({ latestData }) {
               <Line
                 type="monotone"
                 dataKey="soil_top"
-                name="Độ ẩm đỉnh dốc (Top %)"
+                name="Độ ẩm lớp nông (Top %)"
                 stroke="#10b981"
                 strokeWidth={2}
                 dot={false}
@@ -169,7 +172,7 @@ export function RealtimeCharts({ latestData }) {
               <Line
                 type="monotone"
                 dataKey="soil_bottom"
-                name="Độ ẩm chân dốc (Bottom %)"
+                name="Độ ẩm lớp sâu (Bottom %)"
                 stroke="#06b6d4"
                 strokeWidth={2}
                 dot={false}
@@ -220,34 +223,34 @@ export function RealtimeCharts({ latestData }) {
         </div>
       </div>
 
-      {/* Chart 3: Lượng mưa gàu lật */}
+      {/* Chart 3: Trạng thái tấm YL-83 */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg">
         <div className="flex items-center justify-between mb-4">
           <div>
             <h3 className="font-bold text-slate-200 text-sm sm:text-base">
-              Lượng Mưa Tức Thời Từng Bước Đo
+              Lịch sử trạng thái tấm YL-83
             </h3>
-            <p className="text-xs text-slate-400">Số mm nước mưa do gàu lật ghi nhận mỗi chu kỳ 2 giây</p>
           </div>
-          <span className="text-xs font-mono text-sky-400 bg-sky-500/10 px-2 py-0.5 rounded border border-sky-500/20">
-            Đơn vị: mm
-          </span>
         </div>
 
         <div className="h-56 w-full">
           <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={dataPoints}>
+            <LineChart data={dataPoints.filter(point => point.hasRainSample).map(point => ({
+              ...point,
+              rainLevel: typeof point.rain_wet === 'boolean' ? Number(point.rain_wet) : null
+            }))}>
               <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
               <XAxis dataKey="timeStr" stroke="#64748b" tick={{ fontSize: 11 }} />
-              <YAxis stroke="#64748b" domain={[0, 'auto']} tick={{ fontSize: 11 }} />
+              <YAxis stroke="#64748b" domain={[0, 1]} ticks={[0, 1]} tickFormatter={value => value === 1 ? 'Ướt' : 'Khô'} tick={{ fontSize: 11 }} />
               <Tooltip
+                formatter={value => value === 1 ? 'Ướt' : 'Khô'}
                 contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '8px', fontSize: '12px' }}
               />
               <Legend verticalAlign="top" height={36} />
               <Line
                 type="step"
-                dataKey="rain_mm_step"
-                name="Lượng mưa chu kỳ (mm)"
+                dataKey="rainLevel"
+                name="Tấm YL-83"
                 stroke="#38bdf8"
                 strokeWidth={2}
                 dot={false}

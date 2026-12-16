@@ -6,6 +6,8 @@ export function useWebSocket() {
   const [isConnected, setIsConnected] = useState(false);
   const [isStale, setIsStale] = useState(false);
   const [latestData, setLatestData] = useState(null);
+  const [algorithmData, setAlgorithmData] = useState(null);
+  const [telemetryByNode, setTelemetryByNode] = useState({});
   const [nodeStatus, setNodeStatus] = useState({
     node_top: { status: 'offline', rssi: null },
     node_bottom: { status: 'offline', rssi: null }
@@ -50,6 +52,11 @@ export function useWebSocket() {
       try {
         const payload = JSON.parse(event.data);
         setLatestData(payload);
+        if (payload.type === 'ALGORITHM_EVALUATION') setAlgorithmData(payload.data);
+        // Preserve each sensor stream when React batches several WebSocket messages.
+        if (payload.type === 'TELEMETRY_TOP' || payload.type === 'TELEMETRY_BOTTOM') {
+          setTelemetryByNode(previous => ({ ...previous, [payload.type]: payload.data }));
+        }
 
         if (payload.type === 'NODE_STATUS') {
           setNodeStatus(payload.data);
@@ -93,6 +100,8 @@ export function useWebSocket() {
     isConnected,
     isStale,
     latestData,
+    algorithmData,
+    telemetryByNode,
     nodeStatus,
     lastMessageTime
   };

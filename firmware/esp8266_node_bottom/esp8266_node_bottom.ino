@@ -30,9 +30,9 @@
 #include <Wire.h>
 
 // ----------------- CẤU HÌNH WI-FI & MQTT BROKER -----------------
-const char* WIFI_SSID     = "Nha tro vui ve";          // Tên Wi-Fi
-const char* WIFI_PASS     = "nhatrovuive";      // Mật khẩu Wi-Fi
-const char* MQTT_SERVER   = "192.168.1.226";            // IP LAN của máy tính chạy server
+const char* WIFI_SSID     = "";          // Tên Wi-Fi
+const char* WIFI_PASS     = "";      // Mật khẩu Wi-Fi
+const char* MQTT_SERVER   = "192.168.2.103";            // IP LAN của máy tính chạy server
 const int   MQTT_PORT     = 1883;
 const char* MQTT_USER     = "iot_user";
 const char* MQTT_PASSWORD = "iot_secure_pass2026";
@@ -54,6 +54,19 @@ const char* CLIENT_ID     = "esp8266_node_bottom";
 
 // Ngưỡng góc nghiêng tự động kích hoạt cảnh báo cục bộ tại chân dốc
 #define LOCAL_TILT_FAILSAFE_THRESHOLD 2.5 // độ
+const unsigned long LOCAL_TILT_PERSISTENCE_MS = 3000;
+const int MPU_CALIBRATION_SAMPLES = 100;
+const unsigned long MPU_CALIBRATION_INTERVAL_MS = 20;
+const float MPU_CALIBRATION_MAX_RANGE_DEG = 1.0;
+const int MPU_READING_SAMPLES = 8;
+const unsigned long MPU_SAMPLE_INTERVAL_MS = 5;
+const uint8_t MPU_ADDR = 0x68;
+const unsigned long TELEMETRY_INTERVAL = 2000; // 2 giây
+const int DRY_RAW = 1000;
+const int WET_RAW = 350;
+const uint8_t MPU_SETTINGS[][2] = {
+  {0x6B, 0x01}, {0x1A, 0x04}, {0x19, 0x04}, {0x1C, 0x00}
+};
 
 // ----------------- KHỞI TẠO ĐỐI TƯỢNG -----------------
 WiFiClient espClient;
@@ -66,23 +79,32 @@ bool buzzerActive = false;
 String currentLedState = "GREEN";
 String controlMode = "AUTO"; // "AUTO" hoặc "MANUAL"
 bool localAlarmLatched = false;
+bool localMovementActive = false;
+float recoveryTiltThreshold = 1.5;
+unsigned long recoveryDurationMs = 10000;
+bool tiltRecovering = false;
+unsigned long tiltRecoverySince = 0;
 String lastSystemState = "NORMAL";
 
 // Trạng thái cảm biến MPU6050
 bool mpuAvailable = false;
-const uint8_t MPU_ADDR = 0x68;
+const char* mpuReadError = "none";
+int mpuReadDetail = 0;
 float zeroTiltX = 0.0;
 float zeroTiltY = 0.0;
+bool tiltExceeding = false;
+unsigned long tiltExceedSince = 0;
 
 unsigned long lastTelemetryTime = 0;
-const unsigned long TELEMETRY_INTERVAL = 2000; // 2 giây
+int soilRaw = 0;
 
 void setupWiFi();
 void reconnectMQTT();
 void mqttCallback(char* topic, byte* payload, unsigned int length);
 void setLed(String color);
 void checkMPU6050();
-void readMPU6050(float &tiltX, float &tiltY, float &tiltDelta);
+bool readMPU6050(float &tiltX, float &tiltY, float &tiltDelta);
+bool calibrateMPU6050();
 float readSoilMoisture();
 void handleCommand(JsonObject doc);
 void sendAck(const char* cmdId, bool ok, const char* msg);
@@ -134,6 +156,12 @@ void setup() {
   // Khởi tạo I2C cho MPU6050 (SDA=D2, SCL=D1)
   Wire.begin(4, 5);
   checkMPU6050();
+  if (mpuAvailable) {
+    while (!calibrateMPU6050()) {
+      Serial.println("[MPU] Chưa lấy được mốc ổn định. Giữ cảm biến đứng yên để thử lại.");
+      delay(500);
+    }
+  }
 
   // Kết nối Wi-Fi & MQTT
   setupWiFi();
@@ -143,6 +171,11 @@ void setup() {
 }
 
 void loop() {
+  float tiltX = 0, tiltY = 0, tiltDelta = 0;
+  bool tiltValid;
+  float soilMoisture;
+  unsigned long now;
+
   if (WiFi.status() == WL_CONNECTED) {
     if (!mqttClient.connected()) {
       reconnectMQTT();
@@ -151,13 +184,21 @@ void loop() {
   }
 
   // Đọc dữ liệu cảm biến
-  float tiltX = 0, tiltY = 0, tiltDelta = 0;
-  readMPU6050(tiltX, tiltY, tiltDelta);
-  float soilMoisture = readSoilMoisture();
+  tiltValid = readMPU6050(tiltX, tiltY, tiltDelta);
+  soilMoisture = readSoilMoisture();
 
   // ----------------- CƠ CHẾ AN TOÀN TẠI CHỖ (LOCAL FAILSAFE) -----------------
-  if (tiltDelta >= LOCAL_TILT_FAILSAFE_THRESHOLD) {
-    if (!localAlarmLatched) {
+  now = millis();
+  if (tiltValid && tiltDelta >= LOCAL_TILT_FAILSAFE_THRESHOLD) {
+    if (!tiltExceeding) {
+      tiltExceeding = true;
+      tiltExceedSince = now;
+    }
+  } else {
+    tiltExceeding = false;
+  }
+  if (tiltExceeding && now - tiltExceedSince >= LOCAL_TILT_PERSISTENCE_MS) {
+    if (!localMovementActive) {
       setLed("RED");
       digitalWrite(PIN_BUZZER, HIGH);
       buzzerActive = true;
@@ -166,32 +207,58 @@ void loop() {
         barrierState = "CLOSED";
       }
       localAlarmLatched = true;
+      localMovementActive = true;
       lastSystemState = "MOVEMENT";
-      Serial.println("🚨 [EDGE FAILSAFE] Phát hiện sạt lở! Tự động hạ barie & bật còi tại chỗ!");
+      Serial.println("[EDGE FAILSAFE] Góc lệch khỏi mốc >= 2.5 độ duy trì 3 giây. Giữ cảnh báo chuyển động.");
     }
   }
 
+  if (tiltValid && tiltDelta < recoveryTiltThreshold) {
+    if (!tiltRecovering) {
+      tiltRecovering = true;
+      tiltRecoverySince = now;
+    }
+  } else {
+    tiltRecovering = false;
+  }
+  if (localMovementActive && tiltRecovering && now - tiltRecoverySince >= recoveryDurationMs) {
+    localMovementActive = false;
+    digitalWrite(PIN_BUZZER, LOW);
+    buzzerActive = false;
+    lastSystemState = "NORMAL";
+    setLed("GREEN");
+    Serial.println("[MPU] Góc đã ổn định. Tắt cảnh báo, giữ barie chờ xác nhận mở.");
+  }
+
   // ----------------- GỬI DỮ LIỆU ĐỊNH KỲ 2 GIÂY -----------------
-  unsigned long now = millis();
   if (now - lastTelemetryTime >= TELEMETRY_INTERVAL) {
     lastTelemetryTime = now;
 
     if (mqttClient.connected()) {
-      StaticJsonDocument<256> doc;
-      doc["ts"] = (uint32_t)(now / 1000);
+      StaticJsonDocument<384> doc;
+      char buffer[384];
+      bool sentOk;
+      doc["uptime_sec"] = (uint32_t)(now / 1000);
       doc["soil_bottom"] = serialized(String(soilMoisture, 1));
-      doc["tilt_x"] = serialized(String(tiltX, 2));
-      doc["tilt_y"] = serialized(String(tiltY, 2));
-      doc["tilt_delta"] = serialized(String(tiltDelta, 2));
-      doc["state_local"] = localAlarmLatched ? "MOVEMENT" : (soilMoisture > 65.0 ? "WATCH" : "NORMAL");
+      doc["soil_bottom_raw"] = soilRaw;
+      if (tiltValid) {
+        doc["tilt_x"] = serialized(String(tiltX, 2));
+        doc["tilt_y"] = serialized(String(tiltY, 2));
+        doc["tilt_delta"] = serialized(String(tiltDelta, 2));
+      } else {
+        doc["tilt_x"] = nullptr;
+        doc["tilt_y"] = nullptr;
+        doc["tilt_delta"] = nullptr;
+      }
+      doc["state_local"] = localMovementActive ? "MOVEMENT" : lastSystemState;
       doc["barrier"] = barrierState;
+      doc["barrier_latched"] = localAlarmLatched;
       doc["buzzer"] = buzzerActive;
       doc["led"] = currentLedState;
       doc["rssi"] = WiFi.RSSI();
 
-      char buffer[256];
       serializeJson(doc, buffer);
-      bool sentOk = mqttClient.publish("landslide/node_bottom/telemetry", buffer, false);
+      sentOk = mqttClient.publish("landslide/node_bottom/telemetry", buffer, false);
 
       if (sentOk) {
         Serial.print("✔ [Node Bottom] Sent OK: ");
@@ -207,24 +274,52 @@ void loop() {
 
 // ----------------- KIỂM TRA SỰ CÓ MẶT CỦA MPU6050 -----------------
 void checkMPU6050() {
+  byte error;
+
   Wire.beginTransmission(MPU_ADDR);
-  byte error = Wire.endTransmission();
+  error = Wire.endTransmission();
   if (error == 0) {
+    // PLL clock, 21 Hz accelerometer low-pass filter, 200 Hz sampling, +/-2 g.
+    // MPU-6050 Register Map, registers 0x6B, 0x1A, 0x19, 0x1C.
+    for (const auto &setting : MPU_SETTINGS) {
+      bool configured = false;
+      while (!configured) {
+        uint8_t configError;
+
+        Wire.beginTransmission(MPU_ADDR);
+        Wire.write(setting[0]);
+        Wire.write(setting[1]);
+        configError = Wire.endTransmission(true);
+        configured = configError == 0;
+        if (configured) break;
+        Serial.printf("[MPU DEBUG] config register=0x%02X, I2C error=%u\n", setting[0], configError);
+        Serial.println("[MPU] Lỗi cấu hình I2C. Kiểm tra kết nối và khởi động lại.");
+        delay(500);
+      }
+    }
     mpuAvailable = true;
-    Wire.beginTransmission(MPU_ADDR);
-    Wire.write(0x6B); // Thanh ghi nguồn
-    Wire.write(0);    // Bật cảm biến
-    Wire.endTransmission(true);
+    Serial.println("[MPU] Chờ cảm biến ổn định 2 giây trước khi lấy mốc...");
+    delay(2000);
     Serial.println("✔ Đã tìm thấy cảm biến MPU6050 trên chân I2C (D1/D2)!");
   } else {
     mpuAvailable = false;
+    Serial.printf("[MPU DEBUG] address=0x68, I2C error=%u (SDA=D2, SCL=D1)\n", error);
+    Wire.beginTransmission(0x69);
+    if (Wire.endTransmission() == 0) {
+      Serial.println("[MPU DEBUG] Device responds at 0x69; check AD0 (firmware uses 0x68).");
+    }
     Serial.println("ℹ Chưa cắm MPU6050 -> Kích hoạt chế độ test mô phỏng.");
     Serial.println("👉 MẸO TEST: Bạn có thể BẤM GIỮ NÚT 'FLASH' trên bo mạch để giả lập sạt lở!");
   }
 }
 
 // ----------------- ĐỌC GÓC NGHIÊNG / GIA TỐC MPU6050 -----------------
-void readMPU6050(float &tiltX, float &tiltY, float &tiltDelta) {
+bool readMPU6050(float &tiltX, float &tiltY, float &tiltDelta) {
+  int32_t sumX = 0, sumY = 0, sumZ = 0;
+  float fx, fy, fz;
+
+  mpuReadError = "none";
+  mpuReadDetail = 0;
   // Khi chưa có MPU6050: Cho phép dùng nút Flash (GPIO0) để giả lập sạt lở thử nghiệm
   if (!mpuAvailable) {
     if (digitalRead(PIN_BUTTON_SIM) == LOW) {
@@ -238,38 +333,101 @@ void readMPU6050(float &tiltX, float &tiltY, float &tiltDelta) {
       tiltY = -0.2;
       tiltDelta = 0.15;
     }
-    return;
+    return true;
   }
 
-  // Khi đã cắm cảm biến MPU6050 thật: Đọc I2C thanh ghi gia tốc
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x3B);
-  Wire.endTransmission(false);
-  Wire.requestFrom((uint8_t)MPU_ADDR, (size_t)6);
+  for (int sample = 0; sample < MPU_READING_SAMPLES; sample++) {
+    uint8_t readError;
+    size_t bytesRead;
+    uint8_t bytes[6];
+    int16_t ax, ay, az;
 
-  if (Wire.available() >= 6) {
-    int16_t ax = Wire.read() << 8 | Wire.read();
-    int16_t ay = Wire.read() << 8 | Wire.read();
-    int16_t az = Wire.read() << 8 | Wire.read();
-
-    float fx = (float)ax / 16384.0;
-    float fy = (float)ay / 16384.0;
-    float fz = (float)az / 16384.0;
-
-    tiltX = atan2(fy, sqrt(fx * fx + fz * fz)) * 180.0 / PI - zeroTiltX;
-    tiltY = atan2(-fx, sqrt(fy * fy + fz * fz)) * 180.0 / PI - zeroTiltY;
-    tiltDelta = sqrt(tiltX * tiltX + tiltY * tiltY);
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(0x3B);
+    readError = Wire.endTransmission(false);
+    if (readError != 0) {
+      mpuReadError = "I2C register select failed";
+      mpuReadDetail = readError;
+      return false;
+    }
+    bytesRead = Wire.requestFrom((uint8_t)MPU_ADDR, (size_t)6);
+    if (bytesRead != 6) {
+      mpuReadError = "I2C incomplete read; expected 6 bytes";
+      mpuReadDetail = bytesRead;
+      return false;
+    }
+    for (int index = 0; index < 6; index++) bytes[index] = Wire.read();
+    ax = (int16_t)(((uint16_t)bytes[0] << 8) | bytes[1]);
+    ay = (int16_t)(((uint16_t)bytes[2] << 8) | bytes[3]);
+    az = (int16_t)(((uint16_t)bytes[4] << 8) | bytes[5]);
+    if (ax == 0 && ay == 0 && az == 0) {
+      mpuReadError = "accelerometer XYZ all zero";
+      return false;
+    }
+    sumX += ax;
+    sumY += ay;
+    sumZ += az;
+    delay(MPU_SAMPLE_INTERVAL_MS);
   }
+  if (sumX == 0 && sumY == 0 && sumZ == 0) {
+    mpuReadError = "averaged accelerometer XYZ all zero";
+    return false;
+  }
+  fx = (float)sumX / MPU_READING_SAMPLES / 16384.0;
+  fy = (float)sumY / MPU_READING_SAMPLES / 16384.0;
+  fz = (float)sumZ / MPU_READING_SAMPLES / 16384.0;
+  tiltX = atan2(fy, sqrt(fx * fx + fz * fz)) * 180.0 / PI - zeroTiltX;
+  tiltY = atan2(-fx, sqrt(fy * fy + fz * fz)) * 180.0 / PI - zeroTiltY;
+  tiltDelta = sqrt(tiltX * tiltX + tiltY * tiltY);
+  return true;
+}
+
+bool calibrateMPU6050() {
+  float sumX = 0, sumY = 0;
+  float minX = 0, maxX = 0, minY = 0, maxY = 0;
+
+  Serial.println("[MPU] Giữ cảm biến đứng yên khoảng 6 giây để lấy góc mốc...");
+  for (int sample = 0; sample < MPU_CALIBRATION_SAMPLES; sample++) {
+    float x = 0, y = 0, delta = 0;
+    if (!readMPU6050(x, y, delta)) {
+      Serial.printf("[MPU DEBUG] calibration sample=%d: %s; detail=%d\n",
+                    sample, mpuReadError, mpuReadDetail);
+      return false;
+    }
+    if (sample == 0) {
+      minX = maxX = x;
+      minY = maxY = y;
+    }
+    minX = min(minX, x);
+    maxX = max(maxX, x);
+    minY = min(minY, y);
+    maxY = max(maxY, y);
+    if (maxX - minX > MPU_CALIBRATION_MAX_RANGE_DEG ||
+        maxY - minY > MPU_CALIBRATION_MAX_RANGE_DEG) {
+      Serial.printf("[MPU DEBUG] unstable sample=%d: rangeX=%.2f, rangeY=%.2f, limit=%.2f deg\n",
+                    sample, maxX - minX, maxY - minY, MPU_CALIBRATION_MAX_RANGE_DEG);
+      return false;
+    }
+    sumX += x;
+    sumY += y;
+    delay(MPU_CALIBRATION_INTERVAL_MS);
+  }
+  zeroTiltX = sumX / MPU_CALIBRATION_SAMPLES;
+  zeroTiltY = sumY / MPU_CALIBRATION_SAMPLES;
+  Serial.printf("[MPU] Đã lấy mốc X=%.2f, Y=%.2f độ. Các góc gửi đi là độ lệch khỏi mốc.\n",
+                zeroTiltX, zeroTiltY);
+  return true;
 }
 
 // ----------------- KẾT NỐI WI-FI -----------------
 void setupWiFi() {
+  int retries = 0;
+
   Serial.print("Đang kết nối Wi-Fi: ");
   Serial.println(WIFI_SSID);
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
 
-  int retries = 0;
   while (WiFi.status() != WL_CONNECTED && retries < 25) {
     delay(500);
     Serial.print(".");
@@ -304,14 +462,38 @@ void reconnectMQTT() {
 // ----------------- NHẬN LỆNH TỪ SERVER & DASHBOARD -----------------
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
   char message[length + 1];
+  String topicStr;
+
   memcpy(message, payload, length);
   message[length] = '\0';
 
-  String topicStr = String(topic);
+  topicStr = String(topic);
 
   // 1. Nhận trạng thái toàn hệ thống từ Backend
   if (topicStr == "landslide/node_bottom/state") {
     String desiredState = String(message);
+    if (message[0] == '{') {
+      StaticJsonDocument<256> stateDoc;
+      float threshold;
+      float durationSec;
+
+      if (deserializeJson(stateDoc, message)) return;
+      desiredState = stateDoc["state"] | "";
+      threshold = stateDoc["recovery_tilt_threshold"] | recoveryTiltThreshold;
+      durationSec = stateDoc["recovery_duration_sec"] | (recoveryDurationMs / 1000.0);
+      if (threshold > 0 && threshold < LOCAL_TILT_FAILSAFE_THRESHOLD &&
+          durationSec > 0 && durationSec <= 4294967) {
+        recoveryTiltThreshold = threshold;
+        recoveryDurationMs = (unsigned long)(durationSec * 1000);
+      }
+      if (stateDoc["barrier_latched"] == true) {
+        localAlarmLatched = true;
+        if (controlMode == "AUTO") {
+          barrierServo.write(BARRIER_ANGLE_CLOSED);
+          barrierState = "CLOSED";
+        }
+      }
+    }
     Serial.println("[MQTT] Trạng thái từ Server: " + desiredState);
 
     // Chỉ đổi LED và Còi khi CHUYỂN TRẠNG THÁI
@@ -325,6 +507,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
         digitalWrite(PIN_BUZZER, HIGH);
         buzzerActive = true;
         localAlarmLatched = true;
+        localMovementActive = true;
         if (controlMode == "AUTO") {
           barrierServo.write(BARRIER_ANGLE_CLOSED);
           barrierState = "CLOSED";
@@ -333,12 +516,12 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
         setLed("YELLOW");
         digitalWrite(PIN_BUZZER, LOW);
         buzzerActive = false;
-        localAlarmLatched = false;
+        localMovementActive = false;
       } else if (desiredState == "NORMAL") {
         setLed("GREEN");
         digitalWrite(PIN_BUZZER, LOW);
         buzzerActive = false;
-        localAlarmLatched = false;
+        localMovementActive = false;
       }
     } else {
       Serial.println("ℹ [STATE] Trạng thái không đổi (" + desiredState + "), giữ nguyên thiết bị.");
@@ -360,10 +543,10 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 void handleCommand(JsonObject doc) {
   const char* cmdId = doc["cmd_id"];
   const char* action = doc["action"];
-  if (!cmdId || !action) return;
-
   bool ok = true;
   String msg = "";
+
+  if (!cmdId || !action) return;
 
   if (strcmp(action, "barrier_close") == 0) {
     barrierServo.write(BARRIER_ANGLE_CLOSED);
@@ -373,6 +556,8 @@ void handleCommand(JsonObject doc) {
     barrierServo.write(BARRIER_ANGLE_OPEN);
     barrierState = "OPEN";
     localAlarmLatched = false;
+    localMovementActive = false;
+    tiltExceeding = false;
     msg = "Đã mở barie cho xe lưu thông";
   } else if (strcmp(action, "buzzer_on") == 0) {
     digitalWrite(PIN_BUZZER, HIGH);
@@ -396,6 +581,8 @@ void handleCommand(JsonObject doc) {
     digitalWrite(PIN_BUZZER, LOW);
     buzzerActive = false;
     localAlarmLatched = false;
+    localMovementActive = false;
+    tiltExceeding = false;
     setLed("GREEN");
     lastSystemState = "NORMAL";
     msg = "Đã giải phóng chốt an toàn, mở lại barie";
@@ -425,16 +612,18 @@ void handleCommand(JsonObject doc) {
 // ----------------- GỬI PHẢN HỒI XÁC NHẬN (CMD_ACK) -----------------
 void sendAck(const char* cmdId, bool ok, const char* msg) {
   StaticJsonDocument<256> doc;
+  JsonObject stateObj;
+  char buffer[256];
+
   doc["cmd_id"] = cmdId;
   doc["ok"] = ok;
   doc["msg"] = msg;
 
-  JsonObject stateObj = doc.createNestedObject("state");
+  stateObj = doc.createNestedObject("state");
   stateObj["barrier"] = barrierState;
   stateObj["buzzer"] = buzzerActive;
   stateObj["led"] = currentLedState;
 
-  char buffer[256];
   serializeJson(doc, buffer);
   mqttClient.publish("landslide/node_bottom/cmd_ack", buffer, 1);
   Serial.print("Sent ACK: ");
@@ -454,9 +643,11 @@ void setLed(String color) {
 
 // ----------------- ĐỌC ĐỘ ẨM ĐẤT CHÂN DỐC -----------------
 float readSoilMoisture() {
-  int raw = analogRead(PIN_SOIL_ADC);
-  const int DRY_RAW = 1000;
-  const int WET_RAW = 350;
-  float pct = (float)(DRY_RAW - raw) / (float)(DRY_RAW - WET_RAW) * 100.0;
+  int raw;
+  float pct;
+
+  raw = analogRead(PIN_SOIL_ADC);
+  soilRaw = raw;
+  pct = (float)(DRY_RAW - raw) / (float)(DRY_RAW - WET_RAW) * 100.0;
   return constrain(pct, 0.0, 100.0);
 }

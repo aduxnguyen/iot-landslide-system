@@ -2,7 +2,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { db } from '../db/index.js';
 import { getMqttClient, pendingCommands } from '../mqtt/client.js';
 import { getClientIp, recordAuditLog } from '../middleware/auth.js';
-import { getAlgorithmInstances } from '../algorithms/index.js';
+import { getAlgorithmInstances, publishAlarmReset, publishNodeState } from '../algorithms/index.js';
 
 export async function sendControlCommand(req, res) {
   const clientIp = getClientIp(req);
@@ -44,10 +44,12 @@ export async function sendControlCommand(req, res) {
   }
 
   // 2. Xử lý logic an toàn đối với lệnh Reset / Mở Barie
-  if (action === 'reset_alarm' || action === 'barrier_open') {
-    const { proposedAlgo } = getAlgorithmInstances();
-    if (proposedAlgo && proposedAlgo.isLatched) {
-      const resetCheck = proposedAlgo.resetLatch(Boolean(force));
+  const { proposedAlgo } = getAlgorithmInstances();
+  const resetsAlarm = action === 'reset_alarm' ||
+    (action === 'barrier_open' && proposedAlgo?.isLatched);
+  if (resetsAlarm) {
+    if (proposedAlgo) {
+      const resetCheck = proposedAlgo.checkReset(force === true);
       if (!resetCheck.ok) {
         return res.status(400).json({
           ok: false,
@@ -96,6 +98,15 @@ export async function sendControlCommand(req, res) {
   try {
     const ackResult = await executeCommandWithRetry(mqttClient, cmdId, cmdPayload, 2, 5000);
 
+    if (resetsAlarm && proposedAlgo) {
+      const resetResult = proposedAlgo.resetLatch(force === true);
+      if (!resetResult.ok) {
+        publishNodeState();
+        return res.status(409).json({ ok: false, error: resetResult.msg });
+      }
+      publishAlarmReset();
+    }
+
     // Đồng bộ trạng thái vào runtime_state
     if (action === 'barrier_close') {
       db.prepare("UPDATE runtime_state SET barrier_state = 'CLOSED' WHERE id = 1").run();
@@ -108,7 +119,8 @@ export async function sendControlCommand(req, res) {
     } else if (action === 'set_led') {
       db.prepare("UPDATE runtime_state SET led_state = ? WHERE id = 1").run(String(value));
     } else if (action === 'reset_alarm') {
-      db.prepare("UPDATE runtime_state SET barrier_state = 'OPEN', buzzer_state = 0, led_state = 'GREEN' WHERE id = 1").run();
+      db.prepare("UPDATE runtime_state SET barrier_state = 'OPEN', buzzer_state = 0, led_state = ? WHERE id = 1")
+        .run(proposedAlgo?.currentState === 'WATCH' ? 'YELLOW' : 'GREEN');
     }
 
     recordAuditLog({
@@ -129,23 +141,24 @@ export async function sendControlCommand(req, res) {
   } catch (err) {
     db.prepare(`
       UPDATE control_commands
-      SET status = 'timeout', ack_msg = ?
+      SET status = ?, ack_msg = ?
       WHERE cmd_id = ?
-    `).run(err.message, cmdId);
+    `).run(err.code === 'DEVICE_REJECTED' ? 'failed' : 'timeout', err.message, cmdId);
 
     recordAuditLog({
       userId: user.id,
       username: user.username,
-      action: `CMD_${action.toUpperCase()}_TIMEOUT`,
-      details: `Quá thời gian chờ phản hồi ACK từ thiết bị: ${err.message}`,
+      action: `CMD_${action.toUpperCase()}_${err.code === 'DEVICE_REJECTED' ? 'REJECTED' : 'TIMEOUT'}`,
+      details: err.message,
       ip: clientIp,
-      status: 'TIMEOUT'
+      status: err.code === 'DEVICE_REJECTED' ? 'FAILED' : 'TIMEOUT'
     });
 
-    return res.status(504).json({
+    return res.status(err.code === 'DEVICE_REJECTED' ? 502 : 504).json({
       ok: false,
       cmd_id: cmdId,
-      error: `Thiết bị không phản hồi xác nhận (ACK Timeout sau 2 lần thử lại). Vui lòng kiểm tra tín hiệu thực tế của ESP8266.`
+      error: err.code === 'DEVICE_REJECTED' ? err.message :
+        'Thiết bị không phản hồi xác nhận (ACK Timeout sau 2 lần thử lại). Vui lòng kiểm tra tín hiệu thực tế của ESP8266.'
     });
   }
 }
@@ -159,8 +172,6 @@ function executeCommandWithRetry(client, cmdId, payload, maxRetries = 2, timeout
       attempts++;
       console.log(`[Control] Publishing cmd_id=${cmdId} (Attempt ${attempts}/${maxRetries + 1})...`);
 
-      client.publish('landslide/node_bottom/cmd', JSON.stringify(payload), { qos: 1 });
-
       const timer = setTimeout(() => {
         if (attempts <= maxRetries) {
           console.warn(`[Control] Attempt ${attempts} timed out. Retrying cmd_id=${cmdId}...`);
@@ -173,6 +184,7 @@ function executeCommandWithRetry(client, cmdId, payload, maxRetries = 2, timeout
       }, timeoutMs);
 
       pendingCommands.set(cmdId, { resolve, reject, timer });
+      client.publish('landslide/node_bottom/cmd', JSON.stringify(payload), { qos: 1 });
     };
 
     trySend();

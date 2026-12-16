@@ -18,7 +18,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState('overview');
 
   // WebSocket connection & real-time streams
-  const { isConnected, isStale, latestData, nodeStatus } = useWebSocket();
+  const { isConnected, isStale, latestData, algorithmData, telemetryByNode, nodeStatus } = useWebSocket();
 
   // Login form state
   const [loginUser, setLoginUser] = useState('admin');
@@ -147,9 +147,9 @@ export function App() {
   }
 
   // 2. GIAO DIỆN BẢNG ĐIỀU KHIỂN CHÍNH
-  const currentProposedState = latestData?.data?.proposed?.state || 'NORMAL';
-  const isLatched = Boolean(latestData?.data?.is_latched);
-  const stateReason = latestData?.data?.proposed?.reason;
+  const currentProposedState = algorithmData?.proposed?.state || 'NORMAL';
+  const isLatched = Boolean(algorithmData?.is_latched);
+  const stateReason = algorithmData?.proposed?.reason;
 
   return (
     <div className="min-h-screen bg-slate-950 flex flex-col text-slate-100">
@@ -174,7 +174,8 @@ export function App() {
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
         {activeTab === 'overview' && (
           <Overview
-            latestData={latestData}
+            algorithmData={algorithmData}
+            telemetryByNode={telemetryByNode}
             nodeStatus={nodeStatus}
             isStale={isStale}
           />
@@ -183,7 +184,7 @@ export function App() {
           <RealtimeCharts latestData={latestData} />
         )}
         {activeTab === 'control' && (
-          <RemoteControl nodeStatus={nodeStatus} latestData={latestData} />
+          <RemoteControl nodeStatus={nodeStatus} latestData={latestData} algorithmData={algorithmData} />
         )}
         {activeTab === 'config' && (
           <AlgorithmConfig />

@@ -4,6 +4,7 @@ import { BaselineAlgorithm } from './baseline.js';
 
 let proposedAlgo;
 let baselineAlgo;
+let proposedSnapshot;
 let mqttClientInstance = null;
 let wsBroadcastFn = null;
 
@@ -14,6 +15,33 @@ export function initAlgorithms(mqttClient, broadcastFn) {
   const config = getAllConfig();
   proposedAlgo = new ProposedAlgorithm(config);
   baselineAlgo = new BaselineAlgorithm(config);
+  proposedSnapshot = undefined;
+  const runtime = db.prepare('SELECT proposed_state, is_latched FROM runtime_state WHERE id = 1').get();
+  proposedAlgo.isLatched = Boolean(runtime?.is_latched);
+  if (runtime?.proposed_state === 'MOVEMENT') proposedAlgo.currentState = 'MOVEMENT';
+  if (runtime?.proposed_state === 'WATCH') {
+    proposedAlgo.currentState = 'WATCH';
+    proposedAlgo.watchActive = true;
+  }
+  if (runtime?.proposed_state === 'WATCH' || runtime?.proposed_state === 'MOVEMENT') {
+    const event = db.prepare("SELECT sensor_snapshot FROM alarm_events WHERE algorithm = 'PROPOSED' ORDER BY id DESC LIMIT 1").get();
+    if (event?.sensor_snapshot) {
+      try {
+        const snapshot = JSON.parse(event.sensor_snapshot);
+        for (const [key, reading] of [['top', proposedAlgo.soilTop], ['bottom', proposedAlgo.soilBottom]]) {
+          const reference = snapshot[`soil_${key}_reference`];
+          const since = snapshot[`soil_${key}_response_since`];
+          if (Number.isFinite(reference) && reference >= 0 && reference <= 100) reading.reference = reference;
+          if (Number.isFinite(since) && since >= 0 && since * 1000 <= Date.now()) reading.respondedAt = since * 1000;
+        }
+        if (Number.isFinite(snapshot.wet_last_seen_ts)) proposedAlgo.lastWetTs = snapshot.wet_last_seen_ts * 1000;
+        if (snapshot.watch_active === true) proposedAlgo.watchActive = true;
+      } catch (error) {
+        console.warn('[Algorithms] Không đọc được snapshot độ ẩm cũ:', error.message);
+      }
+    }
+  }
+  publishNodeState();
 
   console.log('✔ [Algorithms] Both Proposed (A) and Baseline (B) algorithms initialized.');
 }
@@ -22,11 +50,52 @@ export function reloadAlgorithmConfig() {
   const config = getAllConfig();
   if (proposedAlgo) proposedAlgo.updateConfig(config);
   if (baselineAlgo) baselineAlgo.updateConfig(config);
+  publishNodeState();
   console.log('✔ [Algorithms] Configuration reloaded dynamically from database.');
 }
 
 export function getAlgorithmInstances() {
   return { proposedAlgo, baselineAlgo };
+}
+
+export function getProposedSnapshot() {
+  return proposedSnapshot;
+}
+
+export function publishNodeState() {
+  if (!mqttClientInstance || !proposedAlgo) return;
+  mqttClientInstance.publish('landslide/node_bottom/state', JSON.stringify({
+    state: proposedAlgo.currentState,
+    barrier_latched: proposedAlgo.isLatched,
+    recovery_tilt_threshold: proposedAlgo.config.safe_open_tilt_threshold,
+    recovery_duration_sec: proposedAlgo.config.safe_open_duration_sec
+  }), { retain: true, qos: 1 });
+}
+
+// Called only after a reset command has been acknowledged by the device.
+export function publishAlarmReset() {
+  const nowSec = Math.floor(Date.now() / 1000);
+  proposedSnapshot = {
+    ...proposedSnapshot,
+    is_latched: false,
+    tilt_delta_smoothed: proposedAlgo.emaTiltDelta,
+    tilt_exceed_duration_sec: 0
+  };
+  db.prepare(`
+    UPDATE runtime_state SET proposed_state = ?, is_latched = 0,
+      proposed_state_since = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1
+  `).run(proposedAlgo.currentState, nowSec);
+  publishNodeState();
+  wsBroadcastFn?.({
+    type: 'ALGORITHM_EVALUATION',
+    data: {
+      ts: nowSec,
+      proposed: { state: proposedAlgo.currentState, changed: true, reason: 'Người vận hành xác nhận mở barie, thiết bị đã phản hồi.', snapshot: proposedSnapshot },
+      baseline: { state: baselineAlgo.currentState, changed: false },
+      is_latched: false,
+      barrier_latched: false
+    }
+  });
 }
 
 // Hàm xử lý telemetry từ MQTT
@@ -46,7 +115,10 @@ export function processIncomingTelemetry(data) {
   const controlMode = runtime.control_mode;
 
   // 1. Chạy thuật toán đề xuất (A)
+  const oldProposedState = proposedAlgo.currentState;
+  const oldBarrierLatch = proposedAlgo.isLatched;
   const resProposed = proposedAlgo.processTelemetry(data);
+  proposedSnapshot = resProposed.snapshot;
 
   // 2. Chạy thuật toán baseline (B)
   const resBaseline = baselineAlgo.processTelemetry(data);
@@ -60,7 +132,7 @@ export function processIncomingTelemetry(data) {
       VALUES (?, 'PROPOSED', ?, ?, ?, ?, ?, ?)
     `).run(
       nowSec,
-      proposedAlgo.currentState === resProposed.state ? 'PREVIOUS' : 'NORMAL', // old state
+      oldProposedState,
       resProposed.state,
       resProposed.reason,
       JSON.stringify(resProposed.snapshot),
@@ -74,7 +146,7 @@ export function processIncomingTelemetry(data) {
     if (resProposed.state === 'MOVEMENT') {
       db.prepare("UPDATE runtime_state SET led_state = 'RED', buzzer_state = 1 WHERE id = 1").run();
       if (mqttClientInstance) {
-        mqttClientInstance.publish('landslide/node_bottom/state', 'MOVEMENT', { retain: true, qos: 1 });
+        publishNodeState();
         if (controlMode === 'AUTO') {
           db.prepare("UPDATE runtime_state SET barrier_state = 'CLOSED' WHERE id = 1").run();
           const cmdId = 'auto_' + Date.now();
@@ -90,12 +162,12 @@ export function processIncomingTelemetry(data) {
     } else if (resProposed.state === 'WATCH') {
       db.prepare("UPDATE runtime_state SET led_state = 'YELLOW', buzzer_state = 0 WHERE id = 1").run();
       if (mqttClientInstance) {
-        mqttClientInstance.publish('landslide/node_bottom/state', 'WATCH', { retain: true, qos: 1 });
+        publishNodeState();
       }
     } else if (resProposed.state === 'NORMAL') {
       db.prepare("UPDATE runtime_state SET led_state = 'GREEN', buzzer_state = 0 WHERE id = 1").run();
       if (mqttClientInstance) {
-        mqttClientInstance.publish('landslide/node_bottom/state', 'NORMAL', { retain: true, qos: 1 });
+        publishNodeState();
       }
     }
   }
@@ -127,6 +199,7 @@ export function processIncomingTelemetry(data) {
       updated_at = CURRENT_TIMESTAMP
     WHERE id = 1
   `).run(resProposed.state, resBaseline.state, proposedAlgo.isLatched ? 1 : 0);
+  if (!resProposed.changed && oldBarrierLatch !== proposedAlgo.isLatched) publishNodeState();
 
   // Broadcast WebSocket update
   if (wsBroadcastFn) {
@@ -147,6 +220,7 @@ export function processIncomingTelemetry(data) {
           snapshot: resBaseline.snapshot
         },
         is_latched: proposedAlgo.isLatched,
+        barrier_latched: proposedAlgo.isLatched,
         scenario: currentScenario
       }
     });

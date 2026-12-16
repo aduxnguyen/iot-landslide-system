@@ -18,8 +18,10 @@ import {
   Sparkles
 } from 'lucide-react';
 import { ModalConfirm } from '../components/ModalConfirm';
+import { useAuth } from '../context/AuthContext';
 
-export function RemoteControl({ nodeStatus, latestData }) {
+export function RemoteControl({ nodeStatus, latestData, algorithmData }) {
+  const { token } = useAuth();
   const [controlMode, setControlMode] = useState('AUTO');
   const [barrierState, setBarrierState] = useState('OPEN');
   const [buzzerState, setBuzzerState] = useState(false);
@@ -30,7 +32,7 @@ export function RemoteControl({ nodeStatus, latestData }) {
   const [safeInfo, setSafeInfo] = useState({
     safeDuration: 0,
     requiredDuration: 10,
-    thresholdDeg: 0.8,
+    thresholdDeg: 1.5,
     currentTiltDelta: 0.1
   });
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -48,7 +50,9 @@ export function RemoteControl({ nodeStatus, latestData }) {
   // Load initial status and history
   const loadInitialData = async () => {
     try {
-      const res = await fetch('/api/telemetry/latest');
+      const res = await fetch('/api/telemetry/latest', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
       if (res.ok) {
         const json = await res.json();
         setControlMode(json.runtime.control_mode || 'AUTO');
@@ -58,9 +62,9 @@ export function RemoteControl({ nodeStatus, latestData }) {
         setIsLatched(Boolean(json.runtime.is_latched));
         setSafeInfo({
           safeDuration: json.latest.safe_duration_sec || 0,
-          requiredDuration: 10,
-          thresholdDeg: 0.8,
-          currentTiltDelta: json.latest.tilt_delta_smoothed || 0.1
+          requiredDuration: json.latest.safe_open_duration_sec ?? 10,
+          thresholdDeg: json.latest.safe_open_tilt_threshold ?? 1.5,
+          currentTiltDelta: json.latest.tilt_delta_smoothed ?? 0
         });
       }
 
@@ -73,7 +77,9 @@ export function RemoteControl({ nodeStatus, latestData }) {
   const fetchHistory = async () => {
     setLoadingHistory(true);
     try {
-      const res = await fetch('/api/control/history?limit=30');
+      const res = await fetch('/api/control/history?limit=30', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
       if (res.ok) {
         const json = await res.json();
         setHistory(json.commands || []);
@@ -99,18 +105,31 @@ export function RemoteControl({ nodeStatus, latestData }) {
       if (latestData.data.led) setLedState(latestData.data.led);
     }
 
-    if (latestData.type === 'ALGORITHM_EVALUATION') {
-      setIsLatched(Boolean(latestData.data.is_latched));
-      const snap = latestData.data.proposed?.snapshot;
+    if (latestData.type === 'CMD_ACK') {
+      if (latestData.data?.state) {
+        if (latestData.data.state.barrier) setBarrierState(latestData.data.state.barrier);
+        if (latestData.data.state.buzzer !== undefined) setBuzzerState(Boolean(latestData.data.state.buzzer));
+        if (latestData.data.state.led) setLedState(latestData.data.state.led);
+      }
+      fetchHistory();
+    }
+  }, [latestData]);
+
+  useEffect(() => {
+    if (algorithmData) {
+      setIsLatched(Boolean(algorithmData.is_latched));
+      const snap = algorithmData.proposed?.snapshot;
       if (snap) {
         setSafeInfo((prev) => ({
           ...prev,
           safeDuration: snap.safe_duration_sec ?? prev.safeDuration,
-          currentTiltDelta: snap.tilt_delta_smoothed ?? prev.currentTiltDelta
+          currentTiltDelta: snap.tilt_delta_smoothed ?? prev.currentTiltDelta,
+          requiredDuration: snap.safe_open_duration_sec ?? prev.requiredDuration,
+          thresholdDeg: snap.safe_open_tilt_threshold ?? prev.thresholdDeg
         }));
       }
 
-      const propState = latestData.data.proposed?.state;
+      const propState = algorithmData.proposed?.state;
       if (propState === 'MOVEMENT') {
         setLedState('RED');
         setBuzzerState(true);
@@ -124,15 +143,7 @@ export function RemoteControl({ nodeStatus, latestData }) {
       }
     }
 
-    if (latestData.type === 'CMD_ACK') {
-      if (latestData.data?.state) {
-        if (latestData.data.state.barrier) setBarrierState(latestData.data.state.barrier);
-        if (latestData.data.state.buzzer !== undefined) setBuzzerState(Boolean(latestData.data.state.buzzer));
-        if (latestData.data.state.led) setLedState(latestData.data.state.led);
-      }
-      fetchHistory();
-    }
-  }, [latestData, controlMode]);
+  }, [algorithmData, controlMode]);
 
   // Dispatch Command API
   const sendCommand = async (action, value = null, force = false) => {
@@ -141,7 +152,7 @@ export function RemoteControl({ nodeStatus, latestData }) {
         type: 'error',
         message: 'Lỗi: ESP8266 điều khiển (node_bottom) đang OFFLINE! Không thể phát lệnh.'
       });
-      return;
+      return false;
     }
 
     setPendingAction(action + (value ? `_${value}` : ''));
@@ -150,7 +161,7 @@ export function RemoteControl({ nodeStatus, latestData }) {
     try {
       const res = await fetch('/api/control/command', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ action, value, force })
       });
 
@@ -173,6 +184,7 @@ export function RemoteControl({ nodeStatus, latestData }) {
           setBuzzerState(false);
           setLedState('GREEN');
         }
+        return true;
       } else {
         if (json.requiresConfirm) {
           setIsModalOpen(true);
@@ -181,12 +193,14 @@ export function RemoteControl({ nodeStatus, latestData }) {
           type: 'error',
           message: json.error || 'Lệnh thất bại.'
         });
+        return false;
       }
     } catch (err) {
       setActionFeedback({
         type: 'error',
         message: 'Lỗi mạng hoặc server không phản hồi: ' + err.message
       });
+      return false;
     } finally {
       setPendingAction(null);
       fetchHistory();
@@ -333,7 +347,7 @@ export function RemoteControl({ nodeStatus, latestData }) {
             <div className="flex items-center justify-between p-3 rounded-lg bg-slate-950 border border-slate-800 text-sm">
               <span className="text-slate-300">Khóa Latch An Toàn:</span>
               <span className={`font-mono font-bold ${isLatched ? 'text-red-400' : 'text-emerald-400'}`}>
-                {isLatched ? 'LATCHED (KHÓA)' : 'UNLATCHED (MỞ)'}
+                {isLatched ? 'BARIE CHỜ XÁC NHẬN MỞ' : 'ĐÃ GIẢI PHÓNG CHỐT BARIE'}
               </span>
             </div>
           </div>
@@ -588,10 +602,10 @@ export function RemoteControl({ nodeStatus, latestData }) {
               <div>
                 <h3 className="font-extrabold text-sm sm:text-base text-emerald-300 flex items-center gap-2">
                   <ShieldCheck className="w-5 h-5 text-emerald-400" />
-                  XÁC NHẬN AN TOÀN VÀ MỞ LẠI BARIE (LATCH RESET)
+                  XÁC NHẬN MỞ BARIE
                 </h3>
                 <p className="text-xs text-slate-300 mt-1">
-                  Quy trình an toàn bắt buộc: Hệ thống sẽ tự động đối chiếu độ ổn định góc nghiêng (&lt; 0.8° trong &gt;= 10 giây). Hộp thoại xác nhận 2 bước ngăn chặn thao tác nhầm lẫn.
+                  Hệ thống đối chiếu độ ổn định góc nghiêng (&lt; {safeInfo.thresholdDeg}° trong &gt;= {safeInfo.requiredDuration} giây). Hộp thoại xác nhận gồm 2 bước.
                 </p>
               </div>
 
@@ -682,6 +696,8 @@ export function RemoteControl({ nodeStatus, latestData }) {
         onClose={() => setIsModalOpen(false)}
         onConfirm={({ force }) => sendCommand('reset_alarm', null, force)}
         safeInfo={safeInfo}
+        isSubmitting={pendingAction === 'reset_alarm'}
+        errorMessage={actionFeedback?.type === 'error' ? actionFeedback.message : null}
       />
     </div>
   );

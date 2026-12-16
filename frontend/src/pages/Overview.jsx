@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { useAuth } from '../context/AuthContext';
 import {
   CloudRain,
   Droplets,
@@ -14,93 +15,109 @@ import {
   Gauge
 } from 'lucide-react';
 
-export function Overview({ latestData, nodeStatus, isStale }) {
+export function Overview({ algorithmData, telemetryByNode, nodeStatus, isStale }) {
+  const { token } = useAuth();
   const [telemetry, setTelemetry] = useState(null);
   const [loading, setLoading] = useState(true);
 
   // Fetch initial telemetry snapshot
-  const fetchSnapshot = async () => {
+  const fetchSnapshot = useCallback(async () => {
     try {
-      const res = await fetch('/api/telemetry/latest');
-      if (res.ok) {
-        const data = await res.json();
-        setTelemetry(data);
-      }
+      const res = await fetch('/api/telemetry/latest', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (!res.ok) throw new Error(`Telemetry snapshot HTTP ${res.status}`);
+      const data = await res.json();
+      setTelemetry(data);
     } catch (e) {
       console.error('Error fetching snapshot:', e);
     } finally {
       setLoading(false);
     }
-  };
+  }, [token]);
 
   useEffect(() => {
     fetchSnapshot();
     const interval = setInterval(fetchSnapshot, 10000); // sync every 10s fallback
     return () => clearInterval(interval);
-  }, []);
+  }, [fetchSnapshot]);
 
-  // Sync real-time updates from WebSocket
+  const topData = telemetryByNode.TELEMETRY_TOP;
+  const bottomData = telemetryByNode.TELEMETRY_BOTTOM;
+
   useEffect(() => {
-    if (!latestData) return;
-
-    if (latestData.type === 'TELEMETRY_TOP') {
+    if (topData) {
       setTelemetry((prev) => {
-        if (!prev) return prev;
         return {
           ...prev,
           latest: {
-            ...prev.latest,
-            rain_mm_step: latestData.data.rain_mm_step,
-            soil_top: latestData.data.soil_top
+            ...prev?.latest,
+            rain_wet: topData.rain_wet,
+            soil_top: topData.soil_top,
+            soil_top_raw: topData.soil_top_raw
           }
         };
       });
     }
 
-    if (latestData.type === 'TELEMETRY_BOTTOM') {
-      setTelemetry((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          runtime: {
-            ...prev.runtime,
-            barrier: latestData.data.barrier,
-            buzzer: latestData.data.buzzer
-          },
-          latest: {
-            ...prev.latest,
-            soil_bottom: latestData.data.soil_bottom,
-            tilt_x: latestData.data.tilt_x,
-            tilt_y: latestData.data.tilt_y,
-            tilt_delta: latestData.data.tilt_delta
-          }
-        };
-      });
-    }
+  }, [topData]);
 
-    if (latestData.type === 'ALGORITHM_EVALUATION') {
+  useEffect(() => {
+    if (bottomData) {
       setTelemetry((prev) => {
-        if (!prev) return prev;
         return {
           ...prev,
           runtime: {
-            ...prev.runtime,
-            proposed_state: latestData.data.proposed.state,
-            baseline_state: latestData.data.baseline.state,
-            is_latched: latestData.data.is_latched
+            ...prev?.runtime,
+            barrier: bottomData.barrier,
+            buzzer: bottomData.buzzer
           },
           latest: {
-            ...prev.latest,
-            rain_short_10m: latestData.data.proposed.snapshot?.rain_short_10m ?? prev.latest?.rain_short_10m,
-            soil_derivative: latestData.data.proposed.snapshot?.soil_derivative ?? prev.latest?.soil_derivative,
-            tilt_delta_smoothed: latestData.data.proposed.snapshot?.tilt_delta_smoothed ?? prev.latest?.tilt_delta_smoothed
+            ...prev?.latest,
+            soil_bottom: bottomData.soil_bottom,
+            soil_bottom_raw: bottomData.soil_bottom_raw,
+            tilt_x: bottomData.tilt_x,
+            tilt_y: bottomData.tilt_y,
+            tilt_delta: bottomData.tilt_delta
           }
         };
       });
     }
-  }, [latestData]);
+  }, [bottomData]);
 
-  if (loading && !telemetry) {
+  useEffect(() => {
+    if (nodeStatus.node_top.status === 'offline') {
+      setTelemetry(prev => prev ? { ...prev, latest: { ...prev.latest, rain_wet: null } } : prev);
+    }
+  }, [nodeStatus.node_top.status]);
+
+  useEffect(() => {
+    if (algorithmData) {
+      setTelemetry((prev) => {
+        return {
+          ...prev,
+          runtime: {
+            ...prev?.runtime,
+            proposed_state: algorithmData.proposed.state,
+            baseline_state: algorithmData.baseline.state,
+            is_latched: algorithmData.is_latched
+          },
+          latest: {
+            ...prev?.latest,
+            soil_derivative: algorithmData.proposed.snapshot?.soil_derivative ?? prev?.latest?.soil_derivative,
+            soil_bottom_derivative: algorithmData.proposed.snapshot?.soil_bottom_derivative ?? prev?.latest?.soil_bottom_derivative,
+            soil_response_lag_sec: algorithmData.proposed.snapshot?.soil_response_lag_sec ?? null,
+            watch_pending: algorithmData.proposed.snapshot?.watch_pending ?? false,
+            watch_confirm_duration_sec: algorithmData.proposed.snapshot?.watch_confirm_duration_sec ?? 0,
+            watch_persistence_sec: algorithmData.proposed.snapshot?.watch_persistence_sec ?? 10,
+            tilt_delta_smoothed: algorithmData.proposed.snapshot?.tilt_delta_smoothed ?? prev?.latest?.tilt_delta_smoothed
+          }
+        };
+      });
+    }
+  }, [algorithmData]);
+
+  if ((loading && !telemetry) || !telemetry?.runtime?.proposed_state) {
     return (
       <div className="flex items-center justify-center min-h-[50vh] text-slate-400">
         <Activity className="w-8 h-8 animate-spin text-sky-400 mr-3" />
@@ -157,15 +174,17 @@ export function Overview({ latestData, nodeStatus, isStale }) {
               </span>
               {isLatched && (
                 <span className="bg-red-900/60 text-red-300 border border-red-700/60 text-xs px-2.5 py-0.5 rounded font-mono font-bold">
-                  🔒 LATCH CHỐT CỨNG
+                  🔒 BARIE CHỜ XÁC NHẬN MỞ
                 </span>
               )}
             </div>
             <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-white">
-              {stateConfig.title}
+              {isLatched && proposedState === 'NORMAL' ? 'GÓC ĐÃ ỔN ĐỊNH' : stateConfig.title}
             </h1>
             <p className="text-sm sm:text-base text-slate-300 max-w-2xl">
-              {stateConfig.desc}
+              {isLatched && proposedState !== 'MOVEMENT'
+                ? 'Cảnh báo chuyển động đã kết thúc. Barie giữ đóng, chờ người vận hành xác nhận mở.'
+                : stateConfig.desc}
             </p>
           </div>
 
@@ -200,20 +219,15 @@ export function Overview({ latestData, nodeStatus, isStale }) {
         <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-5 hover:border-slate-700 transition">
           <div className="flex items-center justify-between text-slate-400 mb-3">
             <span className="text-xs uppercase font-semibold tracking-wider flex items-center gap-1.5">
-              <CloudRain className="w-4 h-4 text-sky-400" /> Lượng Mưa Gàu Lật
+              <CloudRain className="w-4 h-4 text-sky-400" /> Tấm cảm biến YL-83
             </span>
             <span className="text-[10px] bg-slate-800 px-2 py-0.5 rounded font-mono text-slate-300">ESP #1 Đỉnh</span>
           </div>
           <div className="space-y-1">
             <div className="flex items-baseline gap-2">
               <span className="text-3xl font-extrabold font-mono text-white">
-                {current.rain_mm_step !== undefined ? current.rain_mm_step : '--'}
+                {current.rain_wet === true ? 'Ướt' : current.rain_wet === false ? 'Khô' : 'Chưa có dữ liệu'}
               </span>
-              <span className="text-sm font-semibold text-slate-400">mm / bước 2s</span>
-            </div>
-            <div className="text-xs text-slate-400 pt-2 flex justify-between border-t border-slate-800/80">
-              <span>Tích lũy 10m: <strong className="text-sky-300 font-mono">{current.rain_short_10m ?? 0} mm</strong></span>
-              <span>1h: <strong className="text-slate-200 font-mono">{current.rain_1h ?? 0} mm</strong></span>
             </div>
           </div>
         </div>
@@ -222,7 +236,7 @@ export function Overview({ latestData, nodeStatus, isStale }) {
         <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-5 hover:border-slate-700 transition">
           <div className="flex items-center justify-between text-slate-400 mb-3">
             <span className="text-xs uppercase font-semibold tracking-wider flex items-center gap-1.5">
-              <Droplets className="w-4 h-4 text-emerald-400" /> Độ Ẩm Đất Trên Dốc
+              <Droplets className="w-4 h-4 text-emerald-400" /> Độ ẩm lớp nông
             </span>
             <span className="text-[10px] bg-slate-800 px-2 py-0.5 rounded font-mono text-slate-300">ESP #1 Đỉnh</span>
           </div>
@@ -233,9 +247,10 @@ export function Overview({ latestData, nodeStatus, isStale }) {
               </span>
               <span className="text-sm font-semibold text-slate-400">%</span>
             </div>
+            <p className="text-xs text-slate-400">ADC thô: {current.soil_top_raw ?? '--'}</p>
             <div className="text-xs text-slate-400 pt-2 flex justify-between border-t border-slate-800/80">
-              <span>Tốc độ thấm (đạo hàm):</span>
-              <strong className="text-emerald-400 font-mono">+{current.soil_derivative ?? 0}%/phút</strong>
+              <span>Xu hướng độ ẩm:</span>
+              <strong className="text-emerald-400 font-mono">{current.soil_derivative ?? 0} điểm %/phút</strong>
             </div>
           </div>
         </div>
@@ -244,7 +259,7 @@ export function Overview({ latestData, nodeStatus, isStale }) {
         <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-5 hover:border-slate-700 transition">
           <div className="flex items-center justify-between text-slate-400 mb-3">
             <span className="text-xs uppercase font-semibold tracking-wider flex items-center gap-1.5">
-              <Droplets className="w-4 h-4 text-cyan-400" /> Độ Ẩm Chân Dốc
+              <Droplets className="w-4 h-4 text-cyan-400" /> Độ ẩm lớp sâu
             </span>
             <span className="text-[10px] bg-slate-800 px-2 py-0.5 rounded font-mono text-slate-300">ESP #2 Chân</span>
           </div>
@@ -256,11 +271,12 @@ export function Overview({ latestData, nodeStatus, isStale }) {
               <span className="text-sm font-semibold text-slate-400">%</span>
             </div>
             <div className="text-xs text-slate-400 pt-2 flex justify-between border-t border-slate-800/80">
-              <span>Độ chênh lệch ngấm:</span>
+              <span>Xu hướng độ ẩm:</span>
               <strong className="text-cyan-300 font-mono">
-                {current.soil_top && current.soil_bottom ? Math.abs(current.soil_top - current.soil_bottom).toFixed(1) : 0}%
+                {current.soil_bottom_derivative ?? 0} điểm %/phút
               </strong>
             </div>
+            <p className="text-xs text-slate-400">ADC thô: {current.soil_bottom_raw ?? '--'}</p>
           </div>
         </div>
 
@@ -274,20 +290,30 @@ export function Overview({ latestData, nodeStatus, isStale }) {
           </div>
           <div className="space-y-1">
             <div className="flex items-baseline gap-2">
-              <span className={`text-3xl font-extrabold font-mono ${current.tilt_delta_smoothed > 2.0 ? 'text-red-400' : 'text-white'}`}>
-                {current.tilt_delta_smoothed ?? current.tilt_delta ?? '--'}
+              <span className={`text-3xl font-extrabold font-mono ${current.tilt_delta > 2.0 ? 'text-red-400' : 'text-white'}`}>
+                {current.tilt_delta ?? '--'}
               </span>
-              <span className="text-sm font-semibold text-slate-400">độ (ΔTilt)</span>
+              <span className="text-sm font-semibold text-slate-400">độ (góc mới nhất)</span>
             </div>
             <div className="text-xs text-slate-400 pt-2 flex justify-between border-t border-slate-800/80">
               <span>X: <strong className="text-slate-200 font-mono">{current.tilt_x ?? 0}°</strong></span>
               <span>Y: <strong className="text-slate-200 font-mono">{current.tilt_y ?? 0}°</strong></span>
-              <span>Raw Δ: <strong className="text-violet-300 font-mono">{current.tilt_delta ?? 0}°</strong></span>
+              <span>EMA: <strong className="text-violet-300 font-mono">{current.tilt_delta_smoothed ?? '--'}°</strong></span>
             </div>
           </div>
         </div>
       </div>
 
+      {current.watch_pending && (
+        <p className="text-sm text-amber-300">
+          Đang xác nhận điều kiện hai lớp đất: {Math.floor(current.watch_confirm_duration_sec ?? 0)}/{current.watch_persistence_sec ?? 10} giây.
+        </p>
+      )}
+      {current.soil_response_lag_sec != null && (
+        <p className="text-xs text-slate-400">
+          Độ trễ phản ứng quan sát lớp nông → lớp sâu: {current.soil_response_lag_sec} giây.
+        </p>
+      )}
       {/* 3. BẢNG SO SÁNH 2 THUẬT TOÁN SONG SONG */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-6">
         <h2 className="text-base font-bold text-slate-200 mb-4 flex items-center gap-2">
@@ -306,7 +332,7 @@ export function Overview({ latestData, nodeStatus, isStale }) {
               </span>
             </div>
             <p className="text-xs text-slate-400">
-              Có lọc nhiễu EMA, tính toán mưa tích lũy, đạo hàm tốc độ thấm nước và yêu cầu góc nghiêng duy trì vượt ngưỡng trong 6s. Có cơ chế chốt an toàn Latch.
+                Lọc EMA và theo dõi phản ứng hai lớp đất theo thời gian để xác nhận WATCH. Chuyển động được xác nhận theo góc MPU, barie giữ đóng đến khi có xác nhận mở.
             </p>
           </div>
 

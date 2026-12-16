@@ -99,14 +99,25 @@ function handleIncomingMessage(topic, payload) {
   if (topic === 'landslide/node_bottom/cmd_ack') {
     try {
       const ack = JSON.parse(payload.toString());
+      const pending = pendingCommands.get(ack.cmd_id);
+      if (!pending) return; // Ignore retained or late acknowledgements of older commands.
       console.log(`[MQTT] Received CMD_ACK for cmd_id=${ack.cmd_id}:`, ack);
 
       // Cập nhật Database
       db.prepare(`
         UPDATE control_commands
-        SET status = 'acked', ack_msg = ?, acked_at = CURRENT_TIMESTAMP
+        SET status = ?, ack_msg = ?, acked_at = CURRENT_TIMESTAMP
         WHERE cmd_id = ?
-      `).run(ack.msg || 'OK', ack.cmd_id);
+      `).run(ack.ok === true ? 'acked' : 'failed', ack.msg || 'Không có xác nhận thành công.', ack.cmd_id);
+
+      clearTimeout(pending.timer);
+      pendingCommands.delete(ack.cmd_id);
+      if (ack.ok !== true) {
+        const error = new Error(ack.msg || 'Thiết bị từ chối thực thi lệnh.');
+        error.code = 'DEVICE_REJECTED';
+        pending.reject(error);
+        return;
+      }
 
       // Cập nhật trạng thái phần cứng nếu có gửi kèm trong ACK
       if (ack.state) {
@@ -122,12 +133,7 @@ function handleIncomingMessage(topic, payload) {
       }
 
       // Xóa timer và resolve promise
-      if (pendingCommands.has(ack.cmd_id)) {
-        const { resolve, timer } = pendingCommands.get(ack.cmd_id);
-        clearTimeout(timer);
-        pendingCommands.delete(ack.cmd_id);
-        resolve({ ok: true, ack });
-      }
+      pending.resolve({ ok: true, ack });
 
       // Broadcast thông báo cập nhật lệnh
       if (broadcastCallback) {
@@ -145,30 +151,39 @@ function handleIncomingMessage(topic, payload) {
   // 3. Telemetry Topics
   try {
     const data = JSON.parse(payload.toString());
+    // Use the backend clock for both nodes, including legacy firmware that sends uptime as ts.
+    const uptime = data.uptime_sec ?? data.ts;
+    const uptimeSec = Number.isInteger(uptime) && uptime >= 0 && uptime <= 4294967 ? uptime : null;
 
     if (topic === 'landslide/node_top/telemetry') {
+      const rainWet = typeof data.rain_wet === 'boolean' ? data.rain_wet : null;
+      const soilTop = Number.isFinite(data.soil_top) && data.soil_top >= 0 && data.soil_top <= 100 ? data.soil_top : null;
+      const soilTopRaw = Number.isInteger(data.soil_top_raw) && data.soil_top_raw >= 0 && data.soil_top_raw <= 1023 ? data.soil_top_raw : null;
+      const rssi = data.rssi ?? null;
       nodeHeartbeats.node_top.lastSeen = nowSec;
       nodeHeartbeats.node_top.status = 'online';
-      nodeHeartbeats.node_top.rssi = data.rssi ?? null;
+      nodeHeartbeats.node_top.rssi = rssi;
 
       db.prepare(`
-        INSERT INTO telemetry (ts, node_id, rain_mm_step, soil_top, rssi)
-        VALUES (?, 'node_top', ?, ?, ?)
-      `).run(data.ts || nowSec, data.rain_mm_step ?? 0, data.soil_top ?? null, data.rssi ?? null);
+        INSERT INTO telemetry (ts, node_id, rain_mm_step, rain_wet, uptime_sec, soil_top, soil_top_raw, rssi)
+        VALUES (?, 'node_top', NULL, ?, ?, ?, ?, ?)
+      `).run(nowSec, rainWet === null ? null : Number(rainWet), uptimeSec, soilTop, soilTopRaw, rssi);
 
       db.prepare("UPDATE runtime_state SET node_top_status = 'online', node_top_last_seen = ? WHERE id = 1").run(nowSec);
 
       // Gửi vào engine thuật toán
       processIncomingTelemetry({
-        ts: data.ts || nowSec,
-        rain_mm_step: data.rain_mm_step,
-        soil_top: data.soil_top
+        ts: nowSec,
+        rain_wet: rainWet,
+        soil_top: soilTop
       });
+
+      broadcastStatusUpdate();
 
       if (broadcastCallback) {
         broadcastCallback({
           type: 'TELEMETRY_TOP',
-          data: { ...data, status: 'online' }
+          data: { ts: nowSec, uptime_sec: uptimeSec, rain_wet: rainWet, soil_top: soilTop, soil_top_raw: soilTopRaw, rssi, status: 'online' }
         });
       }
     }
@@ -179,7 +194,9 @@ function handleIncomingMessage(topic, payload) {
       const rssi = data.rssi ?? null;
       nodeHeartbeats.node_bottom.rssi = rssi;
 
-      const soilBottom = data.soil_bottom ?? data.soil ?? null;
+      const soilBottomValue = data.soil_bottom ?? data.soil;
+      const soilBottom = Number.isFinite(soilBottomValue) && soilBottomValue >= 0 && soilBottomValue <= 100 ? soilBottomValue : null;
+      const soilBottomRaw = Number.isInteger(data.soil_bottom_raw) && data.soil_bottom_raw >= 0 && data.soil_bottom_raw <= 1023 ? data.soil_bottom_raw : null;
       const tiltX = data.tilt_x ?? data.tx ?? null;
       const tiltY = data.tilt_y ?? data.ty ?? null;
       const tiltDelta = data.tilt_delta ?? data.td ?? null;
@@ -189,11 +206,13 @@ function handleIncomingMessage(topic, payload) {
       const led = data.led ?? null;
 
       db.prepare(`
-        INSERT INTO telemetry (ts, node_id, soil_bottom, tilt_x, tilt_y, tilt_delta, state_local, barrier, buzzer, rssi)
-        VALUES (?, 'node_bottom', ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO telemetry (ts, node_id, rain_mm_step, uptime_sec, soil_bottom, soil_bottom_raw, tilt_x, tilt_y, tilt_delta, state_local, barrier, buzzer, rssi)
+        VALUES (?, 'node_bottom', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        data.ts || nowSec,
+        nowSec,
+        uptimeSec,
         soilBottom,
+        soilBottomRaw,
         tiltX,
         tiltY,
         tiltDelta,
@@ -226,23 +245,29 @@ function handleIncomingMessage(topic, payload) {
 
       // Gửi vào engine thuật toán
       processIncomingTelemetry({
-        ts: data.ts || nowSec,
+        ts: nowSec,
         soil_bottom: soilBottom,
         tilt_x: tiltX,
         tilt_y: tiltY,
         tilt_delta: tiltDelta,
+        barrier_latched: data.barrier_latched,
         state_local: stateLocal
       });
+
+      broadcastStatusUpdate();
 
       if (broadcastCallback) {
         broadcastCallback({
           type: 'TELEMETRY_BOTTOM',
           data: {
-            ts: data.ts || nowSec,
+            ts: nowSec,
+            uptime_sec: uptimeSec,
             soil_bottom: soilBottom,
+            soil_bottom_raw: soilBottomRaw,
             tilt_x: tiltX,
             tilt_y: tiltY,
             tilt_delta: tiltDelta,
+            barrier_latched: data.barrier_latched,
             state_local: stateLocal,
             barrier,
             buzzer: buzzer === 1,

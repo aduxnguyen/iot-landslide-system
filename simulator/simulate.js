@@ -30,17 +30,22 @@ const hwState = {
   led: 'GREEN',         // 'GREEN' | 'YELLOW' | 'RED' | 'OFF'
   mode: 'AUTO',         // 'AUTO' | 'MANUAL'
   local_alarm_latched: false,
+  movement_active: false,
   system_state: 'NORMAL'
 };
 
 // Simulated Physics State
 let stepCount = 0;
-let rainCumulative = 0;
+let rainWet = false;
 let soilTop = 18.0;
 let soilBottom = 16.0;
 let tiltX = 0.5;
 let tiltY = -0.2;
 let tiltDelta = 0.1;
+let recoveryTiltThreshold = 1.5;
+let recoveryDurationMs = 10000;
+let tiltExceedSince = null;
+let tiltRecoverySince = null;
 
 // MQTT Clients for Node Top and Node Bottom
 const clientTop = mqtt.connect(`mqtt://${BROKER_HOST}:${BROKER_PORT}`, {
@@ -86,7 +91,17 @@ clientBottom.on('connect', () => {
 // Handle Commands from Server / Web Dashboard
 clientBottom.on('message', (topic, message) => {
   if (topic === 'landslide/node_bottom/state') {
-    const desiredState = message.toString();
+    let desiredState = message.toString();
+    if (desiredState.startsWith('{')) {
+      const desired = JSON.parse(desiredState);
+      desiredState = desired.state;
+      recoveryTiltThreshold = desired.recovery_tilt_threshold ?? recoveryTiltThreshold;
+      recoveryDurationMs = (desired.recovery_duration_sec ?? recoveryDurationMs / 1000) * 1000;
+      if (desired.barrier_latched) {
+        hwState.local_alarm_latched = true;
+        if (hwState.mode === 'AUTO') hwState.barrier = 'CLOSED';
+      }
+    }
     console.log(`[Node Bottom] Server pushed state: ${desiredState}`);
 
     // Chỉ đổi LED và Còi khi CHUYỂN TRẠNG THÁI
@@ -98,15 +113,16 @@ clientBottom.on('message', (topic, message) => {
       if (desiredState === 'NORMAL') {
         hwState.led = 'GREEN';
         hwState.buzzer = false;
-        hwState.local_alarm_latched = false;
+        hwState.movement_active = false;
       } else if (desiredState === 'WATCH') {
         hwState.led = 'YELLOW';
         hwState.buzzer = false;
-        hwState.local_alarm_latched = false;
+        hwState.movement_active = false;
       } else if (desiredState === 'MOVEMENT') {
         hwState.led = 'RED';
         hwState.buzzer = true;
         hwState.local_alarm_latched = true;
+        hwState.movement_active = true;
         if (hwState.mode === 'AUTO') {
           hwState.barrier = 'CLOSED';
         }
@@ -131,6 +147,8 @@ clientBottom.on('message', (topic, message) => {
         case 'barrier_open':
           hwState.barrier = 'OPEN';
           hwState.local_alarm_latched = false;
+          hwState.movement_active = false;
+          tiltExceedSince = null;
           msg = 'Barie đã nâng lên mở đường';
           break;
         case 'buzzer_on':
@@ -150,6 +168,8 @@ clientBottom.on('message', (topic, message) => {
           hwState.barrier = 'OPEN';
           hwState.buzzer = false;
           hwState.local_alarm_latched = false;
+          hwState.movement_active = false;
+          tiltExceedSince = null;
           hwState.led = 'GREEN';
           hwState.system_state = 'NORMAL';
           msg = 'Đã reset toàn bộ cảnh báo an toàn';
@@ -190,72 +210,81 @@ setInterval(() => {
 
   // Auto cycle scenario logic
   if (currentScenario === 'auto_cycle') {
-    const cycle = stepCount % 90; // 90 steps * 2s = 180s cycle
+    const cycle = stepCount % 120; // 120 steps * 2s = 240s cycle
     if (cycle < 20) {
       // 0-40s: Dry
       simulatePhysics('dry');
-    } else if (cycle < 55) {
-      // 40-110s: Soaking
+    } else if (cycle < 95) {
+      // 40-190s: Soaking, allowing the deep layer and WATCH confirmation to respond.
       simulatePhysics('soaking');
     } else {
-      // 110-180s: Movement
+      // 190-240s: Movement
       simulatePhysics('movement');
     }
   } else {
     simulatePhysics(currentScenario);
   }
 
-  // Failsafe edge logic on ESP8266 node_bottom:
-  // If tilt_delta exceeds local threshold (e.g. > 3.0 deg), trigger local alarm immediately!
-  let stateLocal = 'NORMAL';
-  if (soilTop > 50 && soilBottom > 45) stateLocal = 'WATCH';
-  if (tiltDelta > 2.5) {
-    stateLocal = 'MOVEMENT';
-    if (hwState.mode === 'AUTO' && !hwState.local_alarm_latched) {
-      hwState.barrier = 'CLOSED';
-      hwState.buzzer = true;
-      hwState.led = 'RED';
-      hwState.local_alarm_latched = true;
-      console.log('🚨 [Node Bottom LOCAL FAILSAFE] Movement detected on edge! Auto-closing barrier!');
-    }
+  const nowMs = Date.now();
+  if (tiltDelta >= 2.5) {
+    if (tiltExceedSince === null) tiltExceedSince = nowMs;
+  } else {
+    tiltExceedSince = null;
   }
-
-  const nowSec = Math.floor(Date.now() / 1000);
+  if (tiltExceedSince !== null && nowMs - tiltExceedSince >= 6000 && !hwState.movement_active) {
+    if (hwState.mode === 'AUTO') hwState.barrier = 'CLOSED';
+    hwState.buzzer = true;
+    hwState.led = 'RED';
+    hwState.local_alarm_latched = true;
+    hwState.movement_active = true;
+    hwState.system_state = 'MOVEMENT';
+  }
+  if (tiltDelta < recoveryTiltThreshold) {
+    if (tiltRecoverySince === null) tiltRecoverySince = nowMs;
+  } else {
+    tiltRecoverySince = null;
+  }
+  if (hwState.movement_active && tiltRecoverySince !== null && nowMs - tiltRecoverySince >= recoveryDurationMs) {
+    hwState.movement_active = false;
+    hwState.buzzer = false;
+    hwState.system_state = 'NORMAL';
+    hwState.led = 'GREEN';
+  }
+  const stateLocal = hwState.movement_active ? 'MOVEMENT' : hwState.system_state;
 
   // 1. Publish Node Top Telemetry
   const topPayload = JSON.stringify({
-    ts: nowSec,
-    rain_mm_step: parseFloat(currentRainStep.toFixed(2)),
+    rain_wet: rainWet,
     soil_top: parseFloat(soilTop.toFixed(1)),
+    soil_top_raw: Math.round(1000 - soilTop * 6.5),
     rssi: -58 + Math.floor(Math.random() * 5)
   });
   clientTop.publish('landslide/node_top/telemetry', topPayload, { qos: 0 });
 
   // 2. Publish Node Bottom Telemetry
   const bottomPayload = JSON.stringify({
-    ts: nowSec,
     soil_bottom: parseFloat(soilBottom.toFixed(1)),
+    soil_bottom_raw: Math.round(1000 - soilBottom * 6.5),
     tilt_x: parseFloat(tiltX.toFixed(2)),
     tilt_y: parseFloat(tiltY.toFixed(2)),
     tilt_delta: parseFloat(tiltDelta.toFixed(2)),
     state_local: stateLocal,
     barrier: hwState.barrier,
+    barrier_latched: hwState.local_alarm_latched,
     buzzer: hwState.buzzer,
     led: hwState.led,
     rssi: -62 + Math.floor(Math.random() * 6)
   });
   clientBottom.publish('landslide/node_bottom/telemetry', bottomPayload, { qos: 0 });
 
-  console.log(`[Step ${stepCount} - ${currentScenario.toUpperCase()}] Top: Soil=${soilTop.toFixed(1)}% RainStep=${currentRainStep.toFixed(2)}mm | Bottom: Soil=${soilBottom.toFixed(1)}% TiltΔ=${tiltDelta.toFixed(2)}° Barrier=${hwState.barrier} LocalState=${stateLocal}`);
+  console.log(`[Step ${stepCount} - ${currentScenario.toUpperCase()}] Top: Soil=${soilTop.toFixed(1)}% RainPlate=${rainWet ? 'WET' : 'DRY'} | Bottom: Soil=${soilBottom.toFixed(1)}% TiltΔ=${tiltDelta.toFixed(2)}° Barrier=${hwState.barrier} LocalState=${stateLocal}`);
 }, 2000);
-
-let currentRainStep = 0.0;
 
 function simulatePhysics(scenario) {
   const noise = (min, max) => (Math.random() * (max - min) + min);
 
   if (scenario === 'dry') {
-    currentRainStep = 0.0;
+    rainWet = false;
     soilTop = Math.max(12.0, soilTop - 0.2 + noise(-0.1, 0.1));
     soilBottom = Math.max(10.0, soilBottom - 0.1 + noise(-0.1, 0.1));
     tiltX = 0.5 + noise(-0.05, 0.05);
@@ -263,8 +292,7 @@ function simulatePhysics(scenario) {
     tiltDelta = Math.abs(noise(0.02, 0.15));
   } else if (scenario === 'soaking') {
     // Rain is falling, water starts infiltrating top first, then bottom
-    currentRainStep = noise(0.25, 0.65);
-    rainCumulative += currentRainStep;
+    rainWet = true;
 
     soilTop = Math.min(85.0, soilTop + noise(0.4, 0.9));
     // Water percolates to bottom with some lag
@@ -277,8 +305,7 @@ function simulatePhysics(scenario) {
     tiltDelta = Math.abs(noise(0.1, 0.4));
   } else if (scenario === 'movement') {
     // Heavy rain, soil saturated, slope shifting!
-    currentRainStep = noise(0.5, 1.2);
-    rainCumulative += currentRainStep;
+    rainWet = true;
     soilTop = Math.min(95.0, soilTop + noise(0.2, 0.5));
     soilBottom = Math.min(92.0, soilBottom + noise(0.3, 0.6));
 

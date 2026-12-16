@@ -1,16 +1,19 @@
 import React, { useState } from 'react';
 import { AlertTriangle, ShieldAlert, CheckCircle2, X } from 'lucide-react';
 
-export function ModalConfirm({ isOpen, onClose, onConfirm, safeInfo }) {
+export function ModalConfirm({ isOpen, onClose, onConfirm, safeInfo, isSubmitting = false, errorMessage }) {
   const [overrideChecked, setOverrideChecked] = useState(false);
   const [step, setStep] = useState(1);
 
   if (!isOpen) return null;
 
-  const isSafeToOpen = safeInfo.safeDuration >= safeInfo.requiredDuration;
+  const isSafeToOpen = safeInfo.currentTiltDelta < safeInfo.thresholdDeg &&
+    safeInfo.safeDuration >= safeInfo.requiredDuration;
 
-  const handleExecute = () => {
-    onConfirm({ force: !isSafeToOpen });
+  const handleExecute = async () => {
+    if (isSubmitting) return;
+    const succeeded = await onConfirm({ force: !isSafeToOpen });
+    if (!succeeded) return;
     onClose();
     setStep(1);
     setOverrideChecked(false);
@@ -19,6 +22,7 @@ export function ModalConfirm({ isOpen, onClose, onConfirm, safeInfo }) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fadeIn">
       <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-lg w-full p-6 shadow-2xl relative text-slate-100">
+        {errorMessage && <p role="alert" className="mb-4 text-sm text-red-300">{errorMessage}</p>}
         <button
           onClick={onClose}
           className="absolute top-4 right-4 text-slate-400 hover:text-white"
@@ -114,8 +118,8 @@ export function ModalConfirm({ isOpen, onClose, onConfirm, safeInfo }) {
                 </span>
               </label>
             ) : (
-              <p className="text-sm text-slate-300 mb-5">
-                Hệ thống xác nhận các chỉ số cảm biến đã trở về dải an toàn hoàn toàn. Bạn có chắc chắn muốn phát lệnh nâng barie và reset cảnh báo?
+                <p className="text-sm text-slate-300 mb-5">
+                  Góc MPU đã nằm trong vùng phục hồi đủ thời gian. Bạn đã kiểm tra mô hình và xác nhận mở barie?
               </p>
             )}
 
@@ -129,7 +133,7 @@ export function ModalConfirm({ isOpen, onClose, onConfirm, safeInfo }) {
               </button>
               <button
                 type="button"
-                disabled={!isSafeToOpen && !overrideChecked}
+                disabled={isSubmitting || (!isSafeToOpen && !overrideChecked)}
                 onClick={handleExecute}
                 className={`px-4 py-2 text-sm font-semibold rounded-lg transition shadow-md ${
                   !isSafeToOpen && !overrideChecked
@@ -137,7 +141,7 @@ export function ModalConfirm({ isOpen, onClose, onConfirm, safeInfo }) {
                     : 'bg-emerald-600 hover:bg-emerald-500 text-white'
                 }`}
               >
-                Xác nhận & Nâng Barie
+                {isSubmitting ? 'Đang chờ ESP xác nhận…' : 'Xác nhận & Nâng Barie'}
               </button>
             </div>
           </div>

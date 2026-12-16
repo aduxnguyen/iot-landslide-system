@@ -1,6 +1,7 @@
 /**
  * THUẬT TOÁN ĐỀ XUẤT (ALGORITHM A)
- * Phân tích chuỗi thời gian, cửa sổ trượt lượng mưa, tốc độ ngấm nước và bộ lọc duy trì biến thiên góc nghiêng (Persistence Debounce).
+ * Kết hợp độ ẩm lớp nông/lớp sâu theo thời gian, lịch sử tấm YL-83 ướt,
+ * và xác nhận chuyển động bằng góc MPU. Chốt barie độc lập với cảnh báo.
  */
 
 export class ProposedAlgorithm {
@@ -13,96 +14,135 @@ export class ProposedAlgorithm {
     this.isLatched = false;
 
     // Filters & Histories
-    this.emaSoilTop = null;
-    this.emaSoilBottom = null;
+    this.soilTop = { ema: null, reference: null, lastTs: null, history: [], rate: 0, rise: 0, active: false, respondedAt: null };
+    this.soilBottom = { ema: null, reference: null, lastTs: null, history: [], rate: 0, rise: 0, active: false, respondedAt: null };
     this.emaTiltDelta = null;
 
-    this.lastSoilTop = null;
-    this.lastSoilTopTs = null;
-    this.soilDerivative = 0; // %/phút
+    this.lastWetTs = null;
+    this.lastRainTs = null;
+    this.rainWet = null;
+    this.watchActive = false;
+    this.watchSince = null;
+    this.watchClearSince = null;
 
     this.tiltExceedStartTime = null;
-    this.tiltSafeStartTime = Date.now();
+    this.tiltSafeStartTime = null;
+    this.lastTiltTs = null;
+    this.lastTiltDelta = null;
 
-    // Sliding window of rain telemetry: array of { ts, rain_mm }
-    this.rainHistory = [];
   }
 
   updateConfig(cfg) {
     this.config = {
-      rain_window_short_min: cfg.rain_window_short_min ?? 10,
-      rain_window_long_min: cfg.rain_window_long_min ?? 60,
-      rain_short_threshold_mm: cfg.rain_short_threshold_mm ?? 3.0,
-      rain_long_threshold_mm: cfg.rain_long_threshold_mm ?? 10.0,
       soil_derivative_threshold: cfg.soil_derivative_threshold ?? 1.5,
       soil_high_threshold: cfg.soil_high_threshold ?? 65.0,
+      soil_deep_high_threshold: cfg.soil_deep_high_threshold ?? 60,
+      soil_rise_threshold: cfg.soil_rise_threshold ?? 10,
+      soil_watch_hysteresis: cfg.soil_watch_hysteresis ?? 5,
+      soil_trend_window_sec: cfg.soil_trend_window_sec ?? 60,
+      watch_persistence_sec: cfg.watch_persistence_sec ?? 10,
+      watch_clear_persistence_sec: cfg.watch_clear_persistence_sec ?? 20,
+      wet_history_window_sec: cfg.wet_history_window_sec ?? 300,
       tilt_delta_threshold: cfg.tilt_delta_threshold ?? 2.0,
-      tilt_persistence_sec: cfg.tilt_persistence_sec ?? 6,
+      tilt_persistence_sec: cfg.tilt_persistence_sec ?? 3,
       filter_ema_alpha: cfg.filter_ema_alpha ?? 0.3,
-      safe_open_tilt_threshold: cfg.safe_open_tilt_threshold ?? 0.8,
-      safe_open_duration_sec: cfg.safe_open_duration_sec ?? 10,
+      safe_open_tilt_threshold: cfg.movement_clear_tilt_threshold ?? cfg.safe_open_tilt_threshold ?? 1.5,
+      safe_open_duration_sec: cfg.movement_clear_duration_sec ?? cfg.safe_open_duration_sec ?? 10,
     };
   }
 
-  processTelemetry({ ts, rain_mm_step, soil_top, soil_bottom, tilt_delta }) {
+  updateSoil(reading, value, nowMs, highThreshold) {
+    if (value === undefined) return;
+    if (!Number.isFinite(value) || value < 0 || value > 100) {
+      reading.lastTs = null;
+      reading.ema = null;
+      reading.history = [];
+      reading.active = false;
+      reading.respondedAt = null;
+      return;
+    }
+    if (reading.lastTs !== null && nowMs < reading.lastTs) return;
+    if (reading.lastTs === null || nowMs - reading.lastTs > 10000) {
+      this.watchSince = null;
+      this.watchClearSince = null;
+      reading.history = [];
+      reading.ema = null;
+      if (reading.lastTs !== null) reading.respondedAt = null;
+    }
+    if (reading.reference === null) reading.reference = value;
+    reading.ema = reading.ema === null ? value :
+      this.config.filter_ema_alpha * value + (1 - this.config.filter_ema_alpha) * reading.ema;
+    reading.lastTs = nowMs;
+    reading.history = reading.history.filter(point => nowMs - point.ts <= this.config.soil_trend_window_sec * 1000);
+    if (reading.history.at(-1)?.ts === nowMs) reading.history.pop();
+    reading.history.push({ ts: nowMs, value: reading.ema });
+    const first = reading.history[0];
+    const minutes = (nowMs - first.ts) / 60000;
+    reading.rate = minutes > 0 ? (reading.ema - first.value) / minutes : 0;
+    reading.rise = Math.max(0, reading.ema - reading.reference);
+    const high = reading.ema >= highThreshold;
+    const rising = reading.rise >= this.config.soil_rise_threshold &&
+      reading.rate >= this.config.soil_derivative_threshold;
+    const holding = reading.respondedAt !== null &&
+      (reading.ema >= highThreshold - this.config.soil_watch_hysteresis ||
+       reading.rise >= this.config.soil_rise_threshold - this.config.soil_watch_hysteresis);
+    reading.active = high || rising || holding;
+    if (reading.active && reading.respondedAt === null) reading.respondedAt = nowMs;
+    if (!reading.active) reading.respondedAt = null;
+  }
+
+  processTelemetry({ ts, rain_wet, soil_top, soil_bottom, tilt_delta, barrier_latched }) {
     const nowMs = ts ? ts * 1000 : Date.now();
     const alpha = this.config.filter_ema_alpha;
+    if (barrier_latched === true) this.isLatched = true;
 
-    // 1. Cập nhật lượng mưa vào cửa sổ trượt
-    if (rain_mm_step !== undefined && rain_mm_step !== null) {
-      this.rainHistory.push({ ts: nowMs, rain_mm: rain_mm_step });
+    if (typeof rain_wet === 'boolean') {
+      this.rainWet = rain_wet;
+      this.lastRainTs = nowMs;
+      if (rain_wet) this.lastWetTs = nowMs;
     }
-
-    // Dọn dẹp các mẩu tin cũ quá rain_window_long_min
-    const maxWindowMs = this.config.rain_window_long_min * 60 * 1000;
-    this.rainHistory = this.rainHistory.filter(r => nowMs - r.ts <= maxWindowMs);
-
-    // Tính tổng mưa tích lũy
-    const shortWindowMs = this.config.rain_window_short_min * 60 * 1000;
-    let rainShortTotal = 0;
-    let rainLongTotal = 0;
-
-    for (const r of this.rainHistory) {
-      if (nowMs - r.ts <= shortWindowMs) {
-        rainShortTotal += r.rain_mm;
-      }
-      rainLongTotal += r.rain_mm;
+    this.updateSoil(this.soilTop, soil_top, nowMs, this.config.soil_high_threshold);
+    this.updateSoil(this.soilBottom, soil_bottom, nowMs, this.config.soil_deep_high_threshold);
+    const soilFresh = [this.soilTop, this.soilBottom].every(reading =>
+      reading.lastTs !== null && nowMs >= reading.lastTs && nowMs - reading.lastTs <= 10000);
+    const wetRecent = this.lastWetTs !== null && nowMs >= this.lastWetTs &&
+      nowMs - this.lastWetTs <= this.config.wet_history_window_sec * 1000;
+    const bothHigh = this.soilTop.ema >= this.config.soil_high_threshold &&
+      this.soilBottom.ema >= this.config.soil_deep_high_threshold;
+    const watchCandidate = soilFresh && this.soilTop.active && this.soilBottom.active &&
+      (wetRecent || bothHigh);
+    if (watchCandidate) {
+      if (this.watchSince === null) this.watchSince = nowMs;
+      if (nowMs - this.watchSince >= this.config.watch_persistence_sec * 1000) this.watchActive = true;
+    } else {
+      this.watchSince = null;
     }
-
-    // 2. Lọc EMA cho độ ẩm
-    if (soil_top !== undefined && soil_top !== null) {
-      if (this.emaSoilTop === null) {
-        this.emaSoilTop = soil_top;
-      } else {
-        this.emaSoilTop = alpha * soil_top + (1 - alpha) * this.emaSoilTop;
+    const soilRecovered = soilFresh && !this.soilTop.active && !this.soilBottom.active;
+    if (this.watchActive && soilRecovered) {
+      if (this.watchClearSince === null) this.watchClearSince = nowMs;
+      if (nowMs - this.watchClearSince >= this.config.watch_clear_persistence_sec * 1000) {
+        this.watchActive = false;
+        this.watchSince = null;
       }
-
-      // Tính đạo hàm tốc độ tăng độ ẩm (%/phút)
-      if (this.lastSoilTopTs !== null && nowMs > this.lastSoilTopTs) {
-        const deltaMinutes = (nowMs - this.lastSoilTopTs) / 60000;
-        if (deltaMinutes > 0.05) { // tránh chia cho 0
-          const rate = (this.emaSoilTop - this.lastSoilTop) / deltaMinutes;
-          this.soilDerivative = Math.max(0, rate); // chỉ xét tốc độ tăng nước
-          this.lastSoilTop = this.emaSoilTop;
-          this.lastSoilTopTs = nowMs;
-        }
-      } else {
-        this.lastSoilTop = this.emaSoilTop;
-        this.lastSoilTopTs = nowMs;
-      }
-    }
-
-    if (soil_bottom !== undefined && soil_bottom !== null) {
-      if (this.emaSoilBottom === null) {
-        this.emaSoilBottom = soil_bottom;
-      } else {
-        this.emaSoilBottom = alpha * soil_bottom + (1 - alpha) * this.emaSoilBottom;
-      }
+    } else {
+      this.watchClearSince = null;
     }
 
     // 3. Lọc EMA cho độ nghiêng và kiểm tra Persistence (Duy trì vượt ngưỡng)
-    let smoothedTiltDelta = tilt_delta ?? 0;
-    if (tilt_delta !== undefined && tilt_delta !== null) {
+    let smoothedTiltDelta = this.emaTiltDelta ?? 0;
+    const hasValidTilt = Number.isFinite(tilt_delta) && tilt_delta >= 0;
+    if (tilt_delta === null || (tilt_delta !== undefined && !hasValidTilt)) {
+      this.tiltExceedStartTime = null;
+      this.tiltSafeStartTime = null;
+      this.lastTiltTs = null;
+    }
+    if (hasValidTilt) {
+      if (this.lastTiltTs !== null && (nowMs - this.lastTiltTs > 10000 || nowMs < this.lastTiltTs)) {
+        this.tiltExceedStartTime = null;
+        this.tiltSafeStartTime = null;
+      }
+      this.lastTiltTs = nowMs;
+      this.lastTiltDelta = tilt_delta;
       if (this.emaTiltDelta === null) {
         this.emaTiltDelta = tilt_delta;
       } else {
@@ -115,12 +155,14 @@ export class ProposedAlgorithm {
         if (!this.tiltExceedStartTime) {
           this.tiltExceedStartTime = nowMs;
         }
-        this.tiltSafeStartTime = null;
       } else {
         this.tiltExceedStartTime = null;
-        if (!this.tiltSafeStartTime) {
-          this.tiltSafeStartTime = nowMs;
-        }
+      }
+      if (tilt_delta < this.config.safe_open_tilt_threshold &&
+          smoothedTiltDelta < this.config.safe_open_tilt_threshold) {
+        if (this.tiltSafeStartTime === null) this.tiltSafeStartTime = nowMs;
+      } else {
+        this.tiltSafeStartTime = null;
       }
     }
 
@@ -129,14 +171,34 @@ export class ProposedAlgorithm {
 
     // Snapshot chỉ số hiện tại
     const snapshot = {
-      rain_short_10m: parseFloat(rainShortTotal.toFixed(2)),
-      rain_long_60m: parseFloat(rainLongTotal.toFixed(2)),
-      soil_top: parseFloat((this.emaSoilTop ?? soil_top ?? 0).toFixed(1)),
-      soil_bottom: parseFloat((this.emaSoilBottom ?? soil_bottom ?? 0).toFixed(1)),
-      soil_derivative: parseFloat(this.soilDerivative.toFixed(2)),
+      rain_wet: this.lastRainTs !== null && nowMs - this.lastRainTs <= 10000 ? this.rainWet : null,
+      wet_recent: wetRecent,
+      soil_top: this.soilTop.ema,
+      soil_bottom: this.soilBottom.ema,
+      soil_derivative: Number(this.soilTop.rate.toFixed(2)),
+      soil_bottom_derivative: Number(this.soilBottom.rate.toFixed(2)),
+      soil_top_rise: Number(this.soilTop.rise.toFixed(1)),
+      soil_bottom_rise: Number(this.soilBottom.rise.toFixed(1)),
+      soil_top_reference: this.soilTop.reference,
+      soil_bottom_reference: this.soilBottom.reference,
+      soil_top_response_since: this.soilTop.respondedAt === null ? null : this.soilTop.respondedAt / 1000,
+      soil_bottom_response_since: this.soilBottom.respondedAt === null ? null : this.soilBottom.respondedAt / 1000,
+      wet_last_seen_ts: this.lastWetTs === null ? null : this.lastWetTs / 1000,
+      watch_active: this.watchActive,
+      soil_samples_fresh: soilFresh,
+      soil_top_responded: this.soilTop.active,
+      soil_bottom_responded: this.soilBottom.active,
+      soil_response_lag_sec: this.soilTop.respondedAt !== null &&
+        this.soilBottom.respondedAt !== null && this.soilBottom.respondedAt >= this.soilTop.respondedAt
+          ? (this.soilBottom.respondedAt - this.soilTop.respondedAt) / 1000 : null,
+      watch_pending: !this.watchActive && this.watchSince !== null,
+      watch_confirm_duration_sec: this.watchSince !== null ? (nowMs - this.watchSince) / 1000 : 0,
+      watch_persistence_sec: this.config.watch_persistence_sec,
       tilt_delta_smoothed: parseFloat(smoothedTiltDelta.toFixed(2)),
       tilt_exceed_duration_sec: parseFloat(tiltDurationSec.toFixed(1)),
       safe_duration_sec: parseFloat(safeDurationSec.toFixed(1)),
+      safe_open_tilt_threshold: this.config.safe_open_tilt_threshold,
+      safe_open_duration_sec: this.config.safe_open_duration_sec,
       is_latched: this.isLatched
     };
 
@@ -144,40 +206,37 @@ export class ProposedAlgorithm {
     let nextState = this.currentState;
     let transitionReason = '';
 
-    // A. Nếu đang bị LATCH ở MOVEMENT:
-    if (this.isLatched) {
-      nextState = 'MOVEMENT';
-      return {
-        state: nextState,
-        changed: false,
-        reason: 'Hệ thống đang chốt an toàn ở trạng thái MOVEMENT. Chờ xác nhận từ người vận hành.',
-        snapshot
-      };
+    // The movement alarm may recover automatically while the barrier latch remains set.
+    if (this.currentState === 'MOVEMENT') {
+      const hasRecovered = hasValidTilt && this.tiltSafeStartTime !== null &&
+        safeDurationSec >= this.config.safe_open_duration_sec;
+      if (!hasRecovered) {
+        return {
+          state: 'MOVEMENT',
+          changed: false,
+          reason: 'Chờ góc trở về vùng phục hồi và duy trì đủ thời gian.',
+          snapshot
+        };
+      }
+      nextState = 'NORMAL';
+      transitionReason = 'Góc đã ổn định trở lại. Barie giữ đóng, chờ người vận hành xác nhận mở.';
     }
 
     // B. Kiểm tra điều kiện vào MOVEMENT:
-    const isMovementTriggered = tiltDurationSec >= this.config.tilt_persistence_sec;
+    const isMovementTriggered = hasValidTilt && this.tiltExceedStartTime !== null &&
+      tiltDurationSec >= this.config.tilt_persistence_sec;
     if (isMovementTriggered) {
       nextState = 'MOVEMENT';
       this.isLatched = true; // Chốt cứng an toàn
       transitionReason = `Phát hiện dịch chuyển đất bền vững: Độ lệch góc nghiêng duy trì ${tiltDurationSec.toFixed(1)}s (>= ${this.config.tilt_persistence_sec}s) với góc ${smoothedTiltDelta.toFixed(1)}°`;
     } 
-    // C. Kiểm tra điều kiện vào WATCH:
+    // C. WATCH follows the temporal moisture conditions independently of MPU movement.
     else {
-      const isRainExceeded = (rainShortTotal >= this.config.rain_short_threshold_mm) || 
-                             (rainLongTotal >= this.config.rain_long_threshold_mm);
-      const isSoilMoistRising = (this.soilDerivative >= this.config.soil_derivative_threshold) ||
-                                (this.emaSoilTop >= this.config.soil_high_threshold);
-
-      if (isRainExceeded && isSoilMoistRising) {
-        nextState = 'WATCH';
-        transitionReason = `Mưa tích lũy tăng (${rainShortTotal.toFixed(1)}mm/10m) kết hợp độ ẩm đất thấm nhanh (${this.soilDerivative.toFixed(1)}%/phút, đỉnh: ${(this.emaSoilTop ?? 0).toFixed(1)}%)`;
+      nextState = this.watchActive ? 'WATCH' : 'NORMAL';
+      if (this.watchActive) {
+        transitionReason = 'Hai lớp đất đáp ứng điều kiện ẩm bất lợi đủ thời gian. Tiếp tục theo dõi chuyển động.';
       } else if (this.currentState === 'WATCH') {
-        // Điều kiện quay về NORMAL từ WATCH: mưa tạnh và đất không còn tăng độ ẩm
-        if (!isRainExceeded && this.soilDerivative < 0.2 && (this.emaSoilTop ?? 0) < this.config.soil_high_threshold) {
-          nextState = 'NORMAL';
-          transitionReason = 'Lượng mưa và độ ẩm đất đã suy giảm về ngưỡng an toàn bình thường.';
-        }
+        transitionReason = 'Cả hai lớp đất đã giảm dưới vùng cảnh báo đủ thời gian.';
       }
     }
 
@@ -186,6 +245,7 @@ export class ProposedAlgorithm {
       this.currentState = nextState;
       this.stateSince = nowMs;
     }
+    snapshot.is_latched = this.isLatched;
 
     return {
       state: nextState,
@@ -196,10 +256,14 @@ export class ProposedAlgorithm {
   }
 
   // Phương thức reset chốt an toàn (Latch Reset) từ người dùng có thẩm quyền
-  resetLatch(force = false) {
+  checkReset(force = false) {
     const nowMs = Date.now();
     const safeDurationSec = this.tiltSafeStartTime ? (nowMs - this.tiltSafeStartTime) / 1000 : 0;
-    const isSafe = safeDurationSec >= this.config.safe_open_duration_sec;
+    const hasFreshTilt = this.lastTiltTs !== null &&
+      nowMs >= this.lastTiltTs && nowMs - this.lastTiltTs <= 10000;
+    const isSafe = hasFreshTilt && this.lastTiltDelta < this.config.safe_open_tilt_threshold &&
+      this.emaTiltDelta < this.config.safe_open_tilt_threshold &&
+      safeDurationSec >= this.config.safe_open_duration_sec;
 
     if (!isSafe && !force) {
       return {
@@ -208,10 +272,18 @@ export class ProposedAlgorithm {
       };
     }
 
+    return { ok: true };
+  }
+
+  resetLatch(force = false) {
+    const check = this.checkReset(force);
+    if (!check.ok) return check;
+    const nowMs = Date.now();
     this.isLatched = false;
-    this.currentState = 'NORMAL';
+    if (this.currentState === 'MOVEMENT') this.currentState = 'NORMAL';
     this.stateSince = nowMs;
     this.tiltExceedStartTime = null;
+    this.emaTiltDelta = this.lastTiltDelta;
 
     return {
       ok: true,

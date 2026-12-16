@@ -22,9 +22,9 @@
 #include <ArduinoJson.h>
 
 // ----------------- CẤU HÌNH WI-FI & MQTT BROKER -----------------
-const char* WIFI_SSID     = "Nha tro vui ve";          // Tên Wi-Fi
-const char* WIFI_PASS     = "nhatrovuive";      // Mật khẩu Wi-Fi
-const char* MQTT_SERVER   = "192.168.1.226";            // IP LAN của máy tính chạy server
+const char* WIFI_SSID     = "";          // Tên Wi-Fi
+const char* WIFI_PASS     = "";      // Mật khẩu Wi-Fi
+const char* MQTT_SERVER   = "192.168.2.103";            // IP LAN của máy tính chạy server
 const int   MQTT_PORT     = 1883;
 const char* MQTT_USER     = "iot_user";
 const char* MQTT_PASSWORD = "iot_secure_pass2026";
@@ -35,16 +35,21 @@ const char* CLIENT_ID     = "esp8266_node_top";
 #define PIN_RAIN_DO       14  // Chân D5 (GPIO14) nhận tín hiệu mưa từ DO
 #define PIN_LED_ONBOARD   2   // Chân D4 (GPIO2) - Đèn LED xanh trên bo NodeMCU nháy báo hiệu gửi tin
 
+// Mốc ADC thử nghiệm; hiệu chuẩn riêng cho từng đầu dò khi cần.
+const int DRY_RAW = 1000;
+const int WET_RAW = 350;
+const unsigned long TELEMETRY_INTERVAL = 2000; // 2 giây
+
 WiFiClient espClient;
 PubSubClient mqttClient(espClient);
+WiFiEventHandler wifiDisconnectedHandler;
 
 unsigned long lastTelemetryTime = 0;
-const unsigned long TELEMETRY_INTERVAL = 2000; // 2 giây
+int soilRaw = 0;
 
 void setupWiFi();
 void reconnectMQTT();
 float readSoilMoisture();
-float readRainStep();
 
 void setup() {
   Serial.begin(115200);
@@ -61,6 +66,8 @@ void setup() {
 }
 
 void loop() {
+  unsigned long now;
+
   if (WiFi.status() == WL_CONNECTED) {
     if (!mqttClient.connected()) {
       reconnectMQTT();
@@ -68,22 +75,31 @@ void loop() {
     mqttClient.loop();
   }
 
-  unsigned long now = millis();
+  now = millis();
   if (now - lastTelemetryTime >= TELEMETRY_INTERVAL) {
+    float soilTop;
+    int rainDoLevel;
+    bool rainWet;
+    long rssi;
+
     lastTelemetryTime = now;
 
-    float soilTop = readSoilMoisture();
-    float rainStep = readRainStep();
-    long rssi = WiFi.RSSI();
+    soilTop = readSoilMoisture();
+    rainDoLevel = digitalRead(PIN_RAIN_DO);
+    rainWet = rainDoLevel == LOW; // DO active-low
+    Serial.printf("[RAIN DEBUG] D5=%s -> rain_wet=%s (LOW=wet, HIGH=dry)\n",
+                  rainDoLevel == LOW ? "LOW (0)" : "HIGH (1)", rainWet ? "true" : "false");
+    rssi = WiFi.RSSI();
 
     if (mqttClient.connected()) {
       StaticJsonDocument<192> doc;
-      doc["ts"] = (uint32_t)(now / 1000);
-      doc["rain_mm_step"] = serialized(String(rainStep, 2));
+      char buffer[192];
+      doc["uptime_sec"] = (uint32_t)(now / 1000);
+      doc["rain_wet"] = rainWet;
       doc["soil_top"] = serialized(String(soilTop, 1));
+      doc["soil_top_raw"] = soilRaw;
       doc["rssi"] = rssi;
 
-      char buffer[192];
       serializeJson(doc, buffer);
       mqttClient.publish("landslide/node_top/telemetry", buffer, false);
 
@@ -100,12 +116,34 @@ void loop() {
 
 // ----------------- KẾT NỐI WI-FI -----------------
 void setupWiFi() {
+  int retries = 0;
+  int networkCount;
+  bool targetFound = false;
+
   Serial.print("Đang kết nối Wi-Fi: ");
   Serial.println(WIFI_SSID);
+  Serial.printf("[WIFI DEBUG] node_top diagnostic; password length=%u (value hidden)\n",
+                (unsigned int)strlen(WIFI_PASS));
   WiFi.mode(WIFI_STA);
+  wifiDisconnectedHandler = WiFi.onStationModeDisconnected([](const WiFiEventStationModeDisconnected &event) {
+    Serial.printf("[WIFI DEBUG] disconnected reason=%u\n", (unsigned int)event.reason);
+  });
+  networkCount = WiFi.scanNetworks();
+  for (int index = 0; index < networkCount; index++) {
+    if (WiFi.SSID(index) == WIFI_SSID) {
+      targetFound = true;
+      Serial.printf("[WIFI DEBUG] target found; RSSI=%d dBm; channel=%d; security=%d\n",
+                    WiFi.RSSI(index), WiFi.channel(index), (int)WiFi.encryptionType(index));
+    }
+  }
+  if (networkCount < 0) {
+    Serial.printf("[WIFI DEBUG] scan failed; result=%d\n", networkCount);
+  } else if (!targetFound) {
+    Serial.println("[WIFI DEBUG] target SSID not found in this scan.");
+  }
+  WiFi.scanDelete();
   WiFi.begin(WIFI_SSID, WIFI_PASS);
 
-  int retries = 0;
   while (WiFi.status() != WL_CONNECTED && retries < 25) {
     delay(500);
     Serial.print(".");
@@ -115,6 +153,7 @@ void setupWiFi() {
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println("\n✔ Wi-Fi Node Top đã kết nối! IP: " + WiFi.localIP().toString());
   } else {
+    Serial.printf("[WIFI DEBUG] connection status=%d\n", (int)WiFi.status());
     Serial.println("\n⚠ Không kết nối được Wi-Fi. Đang thử lại...");
   }
 }
@@ -138,21 +177,11 @@ void reconnectMQTT() {
 
 // ----------------- ĐỌC ĐỘ ẨM ĐẤT TRÊN ĐỈNH -----------------
 float readSoilMoisture() {
-  int raw = analogRead(PIN_SOIL_ADC);
-  // Cảm biến trở kháng: Ngoài không khí ~ 1024, Cắm nước ~ 300-400
-  const int DRY_RAW = 1000;
-  const int WET_RAW = 350;
-  float pct = (float)(DRY_RAW - raw) / (float)(DRY_RAW - WET_RAW) * 100.0;
-  return constrain(pct, 0.0, 100.0);
-}
+  int raw;
+  float pct;
 
-// ----------------- ĐỌC CẢM BIẾN MƯA TẤM BẢN ĐỒNG -----------------
-float readRainStep() {
-  // Cảm biến mưa MH-RD: Khi có giọt nước, chân DO ở mức LOW
-  int rainDetected = digitalRead(PIN_RAIN_DO);
-  if (rainDetected == LOW) {
-    // Có nước rơi trên tấm cảm biến -> mô phỏng lượng mưa rơi ~0.35 mm trong chu kỳ 2s
-    return 0.35;
-  }
-  return 0.0; // Trời khô ráo, không có mưa
+  raw = analogRead(PIN_SOIL_ADC);
+  soilRaw = raw;
+  pct = (float)(DRY_RAW - raw) / (float)(DRY_RAW - WET_RAW) * 100.0;
+  return constrain(pct, 0.0, 100.0);
 }

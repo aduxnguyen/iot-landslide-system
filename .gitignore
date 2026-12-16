@@ -32,3 +32,14 @@ dist/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local sharing archives
+*.zip
+
+# Local service processes and diagnostic logs
+.local-run/
+
+# Local launcher scripts and generated report
+/start-system.bat
+/start-system.ps1
+/docs/bao-cao-latex/

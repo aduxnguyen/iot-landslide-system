@@ -15,9 +15,12 @@ Hệ thống sử dụng tệp CSDL SQLite duy nhất được tối ưu hóa v�
 - `id` (INTEGER, PK, Auto).
 - `ts` (INTEGER): Timestamp thời gian thực UNIX (giây). Đánh index `idx_telemetry_ts`.
 - `node_id` (TEXT): `'node_top'` hoặc `'node_bottom'`.
-- `rain_mm_step` (REAL): Lượng mưa đo được trong chu kỳ 2s từ gàu lật.
-- `soil_top` (REAL): Độ ẩm đất đỉnh dốc (%).
-- `soil_bottom` (REAL): Độ ẩm đất chân dốc (%).
+- `rain_wet` (INTEGER): Tấm YL-83 ướt (`1`), khô (`0`) hoặc chưa biết (`NULL`).
+- `uptime_sec` (INTEGER): Số giây từ lúc node khởi động, có thể để trống.
+- `rain_mm_step` (REAL): Cột lưu số liệu giả lập từ phiên bản cũ. Giá trị này không được quy đổi sang `rain_wet`.
+- `soil_top` (REAL): Chỉ số độ ẩm lớp nông (% theo thang ADC).
+- `soil_bottom` (REAL): Chỉ số độ ẩm lớp sâu (% theo thang ADC).
+- Ý nghĩa hiện tại của `soil_top` và `soil_bottom` lần lượt là chỉ số độ ẩm lớp nông và lớp sâu. Hai trường `soil_top_raw`, `soil_bottom_raw` lưu ADC 0–1023, để trống với dữ liệu cũ. Các mốc quy đổi firmware hiện tại vẫn cần hiệu chuẩn riêng cho từng đầu dò.
 - `tilt_x`, `tilt_y` (REAL): Góc nghiêng 2 trục MPU6050 (độ).
 - `tilt_delta` (REAL): Độ lệch góc nghiêng tổng hợp $\Delta\text{Tilt}$.
 - `state_local` (TEXT): Trạng thái suy luận cục bộ tại firmware ESP.
@@ -59,3 +62,4 @@ Hệ thống sử dụng tệp CSDL SQLite duy nhất được tối ưu hóa v�
 
 ## 7. Bảng `runtime_state` (Bảng trạng thái đơn lẻ - Singleton)
 - Lưu giữ trạng thái tức thời của hệ thống: `proposed_state`, `baseline_state`, `is_latched`, `control_mode`, `node_top_status`, `node_bottom_status`.
+- `is_latched` biểu diễn chốt barie, độc lập với cảnh báo cảm biến. Sau phục hồi, `proposed_state = NORMAL` hoặc `WATCH` có thể đi cùng `is_latched = 1`. Chỉ xác nhận mở thành công mới giải phóng chốt.

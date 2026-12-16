@@ -75,24 +75,24 @@ export function Navbar({ activeTab, setActiveTab, isWsConnected, isDataStale, no
 
             {/* Node Top Status */}
             <div
-              title={`ESP8266 Đỉnh dốc (Mưa + Độ ẩm trên): ${topOnline ? 'Online' : 'Offline'}`}
+              title={`ESP8266 số 1 (YL-83 + độ ẩm lớp nông): ${topOnline ? 'Online' : 'Offline'}`}
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs border ${
                 topOnline ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20' : 'bg-slate-800 text-slate-400 border-slate-700'
               }`}
             >
               {topOnline ? <Wifi className="w-3.5 h-3.5 text-emerald-400" /> : <WifiOff className="w-3.5 h-3.5 text-slate-500" />}
-              <span>Node 1 (Đỉnh): {topOnline ? `${nodeStatus.node_top.rssi || -60}dBm` : 'OFF'}</span>
+              <span>Node 1 (Nông): {topOnline ? `${nodeStatus.node_top.rssi || -60}dBm` : 'OFF'}</span>
             </div>
 
             {/* Node Bottom Status */}
             <div
-              title={`ESP8266 Chân dốc (Nghiêng + Barie + Độ ẩm dưới): ${bottomOnline ? 'Online' : 'Offline'}`}
+              title={`ESP8266 số 2 (MPU + barie + độ ẩm lớp sâu): ${bottomOnline ? 'Online' : 'Offline'}`}
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs border ${
                 bottomOnline ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20' : 'bg-slate-800 text-slate-400 border-slate-700'
               }`}
             >
               {bottomOnline ? <Wifi className="w-3.5 h-3.5 text-emerald-400" /> : <WifiOff className="w-3.5 h-3.5 text-slate-500" />}
-              <span>Node 2 (Chân): {bottomOnline ? `${nodeStatus.node_bottom.rssi || -60}dBm` : 'OFF'}</span>
+              <span>Node 2 (Sâu): {bottomOnline ? `${nodeStatus.node_bottom.rssi || -60}dBm` : 'OFF'}</span>
             </div>
           </div>
 

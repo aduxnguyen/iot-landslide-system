@@ -16,7 +16,7 @@ export function BannerAlert({ state, isLatched, reason }) {
               </p>
               <p className="text-xs sm:text-sm text-red-100 opacity-90 mt-0.5">
                 {reason || 'Biến thiên góc nghiêng vượt ngưỡng bền vững. Toàn bộ phương tiện bị ngăn vào khu vực sạt lở.'}
-                {isLatched && ' (Trạng thái đang được CHỐT CỨNG. Cần người vận hành xác nhận an toàn để mở lại)'}
+                {isLatched && ' Barie giữ đóng, cần người vận hành xác nhận mở.'}
               </p>
             </div>
           </div>
@@ -41,7 +41,8 @@ export function BannerAlert({ state, isLatched, reason }) {
                 ⚠️ CẢNH BÁO MỨC ĐỘ 2: ĐIỀU KIỆN MƯA KÉO DÀI & ĐẤT ĐANG NGẤM NƯỚC NHANH
               </p>
               <p className="text-xs text-amber-100">
-                {reason || 'Lượng mưa và độ ẩm tăng cao. Hệ thống chuyển sang chế độ giám sát cao độ. Barie vẫn mở.'}
+                {reason || 'Điều kiện đất cần tiếp tục theo dõi.'}
+                {isLatched && ' Barie đang giữ đóng, chờ xác nhận mở.'}
               </p>
             </div>
           </div>
@@ -53,5 +54,14 @@ export function BannerAlert({ state, isLatched, reason }) {
     );
   }
 
+  if (isLatched) {
+    return (
+      <div className="bg-amber-950 border-b border-amber-700 px-4 py-3 text-sm text-amber-200">
+        <div className="max-w-7xl mx-auto">
+          Góc đã ổn định. Barie giữ đóng, chờ người vận hành xác nhận mở trong tab Điều khiển.
+        </div>
+      </div>
+    );
+  }
   return null;
 }

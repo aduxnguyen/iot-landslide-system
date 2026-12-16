@@ -165,46 +165,111 @@ export function AlgorithmConfig() {
                 <Sliders className="w-5 h-5 text-sky-400" />
                 Tham Số Thuật Toán Đề Xuất A (Diễn Biến Chuỗi Thời Gian)
               </h3>
-              <p className="text-xs text-slate-400">Hiệu chỉnh cửa sổ trượt, đạo hàm ngấm nước và bộ lọc duy trì góc nghiêng</p>
+              <p className="text-xs text-slate-400">WATCH kết hợp phản ứng lớp nông và lớp sâu theo thời gian. Các ngưỡng ban đầu dùng để thử, cần hiệu chuẩn lại với đất thật.</p>
             </div>
             <span className="text-[10px] bg-sky-500/20 text-sky-400 px-2 py-0.5 rounded font-mono">Dynamic Reload</span>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
             <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1">
-                Cửa sổ mưa ngắn hạn (phút)
-              </label>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">Nhớ trạng thái tấm ướt (giây)</label>
               <input
                 type="number"
-                step="1"
                 min="1"
-                max="60"
-                value={configs.rain_window_short_min || ''}
-                onChange={(e) => handleChange('rain_window_short_min', e.target.value)}
-                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 font-mono focus:border-sky-500 focus:outline-none"
+                step="0.1"
+                value={configs.wet_history_window_sec ?? 300}
+                onChange={(e) => handleChange('wet_history_window_sec', e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 font-mono"
               />
-              <span className="text-[11px] text-slate-500">Mặc định: 10 phút</span>
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1">
-                Ngưỡng mưa ngắn hạn (mm)
-              </label>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">Cửa sổ xu hướng độ ẩm (giây)</label>
               <input
                 type="number"
+                min="2"
                 step="0.1"
-                min="0.1"
-                value={configs.rain_short_threshold_mm || ''}
-                onChange={(e) => handleChange('rain_short_threshold_mm', e.target.value)}
-                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 font-mono focus:border-sky-500 focus:outline-none"
+                value={configs.soil_trend_window_sec ?? 60}
+                onChange={(e) => handleChange('soil_trend_window_sec', e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 font-mono"
               />
-              <span className="text-[11px] text-slate-500">Mặc định: 3.0 mm</span>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">Mức ẩm cao lớp nông (%)</label>
+              <input
+                type="number"
+                min="1"
+                step="0.1"
+                value={configs.soil_high_threshold ?? 65}
+                onChange={(e) => handleChange('soil_high_threshold', e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">Mức ẩm cao lớp sâu (%)</label>
+              <input
+                type="number"
+                min="1"
+                step="0.1"
+                value={configs.soil_deep_high_threshold ?? 60}
+                onChange={(e) => handleChange('soil_deep_high_threshold', e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">Mức tăng phản ứng (điểm phần trăm)</label>
+              <input
+                type="number"
+                min="0.1"
+                step="0.1"
+                value={configs.soil_rise_threshold ?? 10}
+                onChange={(e) => handleChange('soil_rise_threshold', e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">Khoảng nhả độ ẩm (điểm phần trăm)</label>
+              <input
+                type="number"
+                min="0.1"
+                step="0.1"
+                value={configs.soil_watch_hysteresis ?? 5}
+                onChange={(e) => handleChange('soil_watch_hysteresis', e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">Xác nhận WATCH (giây)</label>
+              <input
+                type="number"
+                min="1"
+                step="0.1"
+                value={configs.watch_persistence_sec ?? 10}
+                onChange={(e) => handleChange('watch_persistence_sec', e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">Xác nhận giảm ẩm (giây)</label>
+              <input
+                type="number"
+                min="1"
+                step="0.1"
+                value={configs.watch_clear_persistence_sec ?? 20}
+                onChange={(e) => handleChange('watch_clear_persistence_sec', e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 font-mono"
+              />
             </div>
 
             <div>
               <label className="block text-xs font-semibold text-slate-300 mb-1">
-                Tốc độ tăng độ ẩm dốc (%/phút)
+                Xu hướng tăng tối thiểu (điểm %/phút)
               </label>
               <input
                 type="number"
@@ -213,7 +278,7 @@ export function AlgorithmConfig() {
                 onChange={(e) => handleChange('soil_derivative_threshold', e.target.value)}
                 className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 font-mono focus:border-sky-500 focus:outline-none"
               />
-              <span className="text-[11px] text-slate-500">Đạo hàm nước thấm. Mặc định: 1.5 %/m</span>
+              <span className="text-[11px] text-slate-500">Mặc định thử: 1.5 điểm phần trăm/phút.</span>
             </div>
 
             <div>
@@ -242,9 +307,37 @@ export function AlgorithmConfig() {
                 onChange={(e) => handleChange('tilt_persistence_sec', e.target.value)}
                 className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 font-mono focus:border-sky-500 focus:outline-none"
               />
-              <span className="text-[11px] text-slate-500">Persistence Debounce. Mặc định: 6s</span>
+              <span className="text-[11px] text-slate-500">Persistence Debounce. Mặc định: 3s</span>
             </div>
 
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">
+                Góc phục hồi cảnh báo (độ)
+              </label>
+              <input
+                type="number"
+                step="0.1"
+                min="0.1"
+                value={configs.movement_clear_tilt_threshold ?? 1.5}
+                onChange={(e) => handleChange('movement_clear_tilt_threshold', e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100"
+              />
+              <span className="text-[11px] text-slate-500">Mặc định thử 1.5°, cần hiệu chuẩn trên mô hình.</span>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">
+                Thời gian phục hồi (giây)
+              </label>
+              <input
+                type="number"
+                step="1"
+                min="1"
+                value={configs.movement_clear_duration_sec ?? 10}
+                onChange={(e) => handleChange('movement_clear_duration_sec', e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100"
+              />
+              <span className="text-[11px] text-slate-500">Tự tắt cảnh báo sau khi ổn định. Barie chờ xác nhận mở.</span>
+            </div>
             <div>
               <label className="block text-xs font-semibold text-slate-300 mb-1">
                 Hệ số lọc trượt EMA Alpha (0.1 - 0.9)
@@ -285,20 +378,6 @@ export function AlgorithmConfig() {
                 className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 font-mono focus:border-sky-500 focus:outline-none"
               />
               <span className="text-[11px] text-slate-500">Mặc định: 65%</span>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1">
-                Ngưỡng lượng mưa Baseline (mm)
-              </label>
-              <input
-                type="number"
-                step="0.5"
-                value={configs.baseline_rain_threshold || ''}
-                onChange={(e) => handleChange('baseline_rain_threshold', e.target.value)}
-                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 font-mono focus:border-sky-500 focus:outline-none"
-              />
-              <span className="text-[11px] text-slate-500">Mặc định: 5.0 mm</span>
             </div>
 
             <div>

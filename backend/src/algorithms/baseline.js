@@ -9,31 +9,41 @@ export class BaselineAlgorithm {
     this.updateConfig(config);
     this.currentState = 'NORMAL';
     this.stateSince = Date.now();
+    this.readings = {};
+    this.timestamps = {};
   }
 
   updateConfig(cfg) {
     this.config = {
       baseline_soil_threshold: cfg.baseline_soil_threshold ?? 65.0,
-      baseline_rain_threshold: cfg.baseline_rain_threshold ?? 5.0,
       baseline_tilt_threshold: cfg.baseline_tilt_threshold ?? 2.0,
     };
   }
 
-  processTelemetry({ ts, rain_mm_step, soil_top, tilt_delta }) {
+  processTelemetry({ ts, soil_top, soil_bottom, tilt_delta }) {
     const nowMs = ts ? ts * 1000 : Date.now();
     let nextState = 'NORMAL';
     let transitionReason = 'Các chỉ số nằm dưới ngưỡng cố định';
 
-    const currentTilt = tilt_delta ?? 0;
-    const currentSoil = soil_top ?? 0;
-    const currentRain = rain_mm_step ?? 0;
+    for (const [key, value] of Object.entries({ soil_top, soil_bottom, tilt_delta })) {
+      if (value === undefined) continue;
+      this.readings[key] = Number.isFinite(value) && value >= 0 ? value : null;
+      this.timestamps[key] = nowMs;
+    }
+    const current = {};
+    for (const key of ['soil_top', 'soil_bottom', 'tilt_delta']) {
+      const age = nowMs - this.timestamps[key];
+      current[key] = age >= 0 && age <= 10000 ? this.readings[key] : null;
+    }
+    const currentTilt = current.tilt_delta ?? 0;
+    const currentSoil = Math.max(current.soil_top ?? 0, current.soil_bottom ?? 0);
 
     if (currentTilt >= this.config.baseline_tilt_threshold) {
       nextState = 'MOVEMENT';
       transitionReason = `Ngưỡng góc nghiêng tức thời (${currentTilt.toFixed(1)}°) vượt ngưỡng cố định (${this.config.baseline_tilt_threshold}°)`;
-    } else if (currentSoil >= this.config.baseline_soil_threshold || currentRain >= this.config.baseline_rain_threshold) {
+    } else if (currentSoil >= this.config.baseline_soil_threshold) {
       nextState = 'WATCH';
-      transitionReason = `Độ ẩm tức thời (${currentSoil.toFixed(1)}%) hoặc lượng mưa (${currentRain.toFixed(1)}mm) vượt ngưỡng cố định`;
+      transitionReason = `Một lớp đất vượt ngưỡng độ ẩm tức thời (${currentSoil.toFixed(1)}%)`;
     }
 
     const changed = nextState !== this.currentState;
@@ -47,9 +57,7 @@ export class BaselineAlgorithm {
       changed,
       reason: transitionReason,
       snapshot: {
-        rain_step: currentRain,
-        soil_top: currentSoil,
-        tilt_delta: currentTilt
+        ...current
       }
     };
   }

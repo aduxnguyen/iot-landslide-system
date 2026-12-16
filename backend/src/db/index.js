@@ -29,6 +29,19 @@ export function initDatabase() {
   const schemaSql = fs.readFileSync(schemaPath, 'utf8');
   db.exec(schemaSql);
 
+  const telemetryColumns = db.prepare('PRAGMA table_info(telemetry)').all().map(column => column.name);
+  if (!telemetryColumns.includes('rain_wet')) {
+    db.exec('ALTER TABLE telemetry ADD COLUMN rain_wet INTEGER CHECK (rain_wet IN (0, 1))');
+  }
+  if (!telemetryColumns.includes('uptime_sec')) {
+    db.exec('ALTER TABLE telemetry ADD COLUMN uptime_sec INTEGER');
+  }
+  for (const column of ['soil_top_raw', 'soil_bottom_raw']) {
+    if (!telemetryColumns.includes(column)) {
+      db.exec(`ALTER TABLE telemetry ADD COLUMN ${column} INTEGER CHECK (${column} BETWEEN 0 AND 1023)`);
+    }
+  }
+
   try {
     db.exec("ALTER TABLE runtime_state ADD COLUMN led_state TEXT DEFAULT 'GREEN';");
   } catch {
@@ -37,6 +50,18 @@ export function initDatabase() {
 
   seedDefaultUsers();
   seedDefaultConfig();
+  const seedRecovery = db.prepare('INSERT OR IGNORE INTO system_config (key, value, category, description) VALUES (?, ?, ?, ?)');
+  seedRecovery.run('movement_clear_tilt_threshold', '1.5', 'safety', 'Ngưỡng phục hồi cảnh báo thử nghiệm (độ), cần hiệu chuẩn trên mô hình');
+  seedRecovery.run('movement_clear_duration_sec', '10', 'safety', 'Thời gian trong vùng phục hồi trước khi tự tắt cảnh báo (giây)');
+  for (const [key, value, description] of [
+    ['soil_deep_high_threshold', '60', 'Ngưỡng độ ẩm cao lớp sâu (%)'],
+    ['soil_rise_threshold', '10', 'Mức tăng so với mẫu đầu tiên để ghi nhận phản ứng (điểm phần trăm)'],
+    ['soil_watch_hysteresis', '5', 'Khoảng nhả phản ứng ẩm (điểm phần trăm)'],
+    ['soil_trend_window_sec', '60', 'Cửa sổ tính xu hướng độ ẩm (giây)'],
+    ['watch_persistence_sec', '10', 'Thời gian xác nhận WATCH (giây)'],
+    ['watch_clear_persistence_sec', '20', 'Thời gian xác nhận cả hai lớp đã giảm ẩm (giây)'],
+    ['wet_history_window_sec', '300', 'Cửa sổ ghi nhớ tấm YL-83 ướt (giây)']
+  ]) seedRecovery.run(key, value, 'algorithm', description);
   seedRuntimeState();
   console.log('✔ [Database] Schema and initial seed initialized successfully.');
 }
@@ -76,7 +101,7 @@ function seedDefaultConfig() {
       ['soil_derivative_threshold', '1.5', 'algorithm', 'Tốc độ tăng độ ẩm dốc (%/phút)'],
       ['soil_high_threshold', '65.0', 'algorithm', 'Ngưỡng độ ẩm đất cao (%)'],
       ['tilt_delta_threshold', '2.0', 'algorithm', 'Ngưỡng biến thiên góc nghiêng (độ)'],
-      ['tilt_persistence_sec', '6', 'algorithm', 'Thời gian duy trì biến thiên góc nghiêng để xác nhận (giây)'],
+      ['tilt_persistence_sec', '3', 'algorithm', 'Thời gian duy trì biến thiên góc nghiêng để xác nhận (giây)'],
       ['filter_ema_alpha', '0.3', 'algorithm', 'Hệ số lọc trung bình trượt EMA (0.1 - 0.9)'],
 
       // Baseline Algorithm Parameters

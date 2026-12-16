@@ -117,7 +117,7 @@ export function AlgorithmCompare() {
           </div>
 
           <p className="text-xs text-slate-400 leading-relaxed">
-            ✔ Nhờ bộ lọc thời gian và tính toán tốc độ ngấm nước, thuật toán loại bỏ hoàn toàn các cú sốc góc nghiêng tức thời dưới 6 giây và không gây báo động giả khi chỉ mới mưa nhỏ.
+            ✔ Thuật toán kết hợp lọc EMA, thời gian xác nhận nghiêng (mặc định 3 giây) và diễn biến độ ẩm hai lớp nhằm giảm cảnh báo do tín hiệu nhất thời. Hiệu quả cần được đánh giá qua thí nghiệm.
           </p>
         </div>
 
